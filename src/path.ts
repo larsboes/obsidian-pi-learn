@@ -114,8 +114,15 @@ export function resumePoint(path: LearningPath): ResumePoint {
   return node ? { node, reason: 'ready' } : { node: null, reason: 'blocked' };
 }
 
-export type Kind = 'teach' | 'practice' | 'curate';
-export interface SittingBrief { outcome?: string; minutes?: number; next?: string; structure?: string[]; related?: string[] }
+export type Kind = 'teach' | 'practice' | 'curate' | 'ingest' | 'synthesize';
+export interface SittingBrief {
+  outcome?: string;
+  minutes?: number;
+  next?: string;
+  structure?: string[];
+  related?: string[];
+  calibration?: string[];
+}
 
 /** The opening prompt, including a learner-supplied goal, budget and graph-derived next step. */
 export function sittingPrompt(kind: Kind, path: string | null, focus: string | null, topic: string, brief: SittingBrief = {}): string {
@@ -125,6 +132,10 @@ export function sittingPrompt(kind: Kind, path: string | null, focus: string | n
     prompt += '\nUse direct read/edit/write tools for routine note changes. Do not add temporary shell backups or mandatory prose-linter commands. Respect any permission refusal; do not retry denied or deferred actions through another tool.';
     if (brief.related?.length) prompt += `\nDirectly related notes: ${brief.related.join(', ')}`;
     if (brief.structure) prompt += `\nStructure check for this scope:\n${brief.structure.length ? brief.structure.map((issue) => `- ${issue}`).join('\n') : 'No placement, metadata or unresolved-link issues found.'}`;
+  } else if (kind === 'ingest') {
+    prompt = `/skill:ingest Ingest ${focus ?? path ?? topic}. Probe what I already hold, winnow only non-redundant concepts and claims, and link them into Knowledge/ without dumping passive summaries.`;
+  } else if (kind === 'synthesize') {
+    prompt = `/skill:synthesize Synthesize ${focus ?? path ?? topic}${brief.related?.length ? ` alongside related notes (${brief.related.slice(0, 4).join(', ')})` : ''}. Surface contrasts, shared mechanisms and boundary conditions, then record explicit bridge links.`;
   } else if (kind === 'practice') {
     if (focus) prompt = `/skill:practice Practice the claims of ${focus}${path ? `, on the learning path ${path}` : ''}.`;
     else if (path) prompt = `/skill:practice Practice the held nodes of the learning path ${path}.`;
@@ -138,6 +149,7 @@ export function sittingPrompt(kind: Kind, path: string | null, focus: string | n
   if ((path || focus) && topic) prompt += ` ${topic}`;
   if (brief.outcome?.trim()) prompt += `\nDesired outcome: ${brief.outcome.trim()}`;
   if (brief.minutes !== undefined) prompt += `\nTime budget: ${brief.minutes} minutes. Plan within this budget and reserve time to close; stop with an honest handoff if work remains.`;
+  if (brief.calibration?.length) prompt += `\nLearner context (from vault records):\n${brief.calibration.map((b) => `- ${b}`).join('\n')}`;
   if (kind !== 'curate') prompt += `\n\n${ACTIVITY_GUIDE}`;
   return prompt;
 }

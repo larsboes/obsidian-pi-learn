@@ -246,7 +246,7 @@ function hostRenders(ctx: ExtensionContext): boolean {
  */
 async function fromHost<T extends object>(
 	ctx: ExtensionContext,
-	widget: "quiz" | "quiz-review",
+	widget: "quiz" | "quiz-review" | "narrow" | "recall" | "spot" | "order",
 	params: unknown,
 	empty: T,
 ): Promise<T> {
@@ -254,7 +254,7 @@ async function fromHost<T extends object>(
 	if (raw === undefined) return empty;
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		const list = widget === "quiz-review" ? "outcomes" : "answers";
+		const list = widget === "quiz-review" ? "outcomes" : widget === "narrow" ? "verdicts" : "answers";
 		if (parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>)[list])) {
 			return parsed as T;
 		}
@@ -1493,7 +1493,7 @@ async function runNarrow(
 		details: { topic: params.topic, verdicts: [], cancelled: true },
 	});
 
-	if (ctx.mode !== "tui") {
+	if (ctx.mode !== "tui" && !hostRenders(ctx)) {
 		return error(`${NON_TUI_ERROR} List the candidates as plain numbered text and ask which to keep.`);
 	}
 	if (candidates.length === 0) return error("Error: no candidates provided");
@@ -1503,7 +1503,9 @@ async function runNarrow(
 		seen.add(c.id);
 	}
 
-	const result = await ctx.ui.custom<NarrowResult>((tui, theme, _kb, done) => {
+	const result: NarrowResult = hostRenders(ctx)
+		? await fromHost(ctx, "narrow", { topic: params.topic, candidates }, { topic: params.topic, verdicts: [], cancelled: true })
+		: await ctx.ui.custom<NarrowResult>((tui, theme, _kb, done) => {
 		let index = 0;
 		const cache = new ScreenCache();
 		let reasonPhase = false;
@@ -1877,6 +1879,108 @@ export default function questions(pi: ExtensionAPI) {
 				0,
 				0,
 			);
+		},
+	});
+
+	/* ───────── recall, spot, order (Obsidian Learn interactive cards) ───────── */
+
+	pi.registerTool({
+		name: "recall",
+		label: "Free Recall",
+		description:
+			"Prompt the learner to explain a mechanism or derive a claim from memory before revealing the reference answer, then self-rate (missed / partial / solid) with confidence. Best for Feynman-style active recall.",
+		promptSnippet: "recall(prompts) — free-recall card: explain from memory, then reveal and self-rate",
+		parameters: Type.Object({
+			topic: Type.String({ description: "Topic or concept being recalled." }),
+			prompts: Type.Array(
+				Type.Object({
+					id: Type.String(),
+					prompt: Type.String({ description: "Question asking the learner to explain from memory." }),
+					reference: Type.String({ description: "Canonical explanation revealed after the learner answers." }),
+					hint: Type.Optional(Type.String({ description: "Optional nudge if stuck." })),
+				}),
+			),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const p = params as { topic: string; prompts: Array<{ id: string; prompt: string; reference: string; hint?: string }> };
+			if (!hostRenders(ctx)) {
+				return { content: [{ type: "text", text: `${NON_TUI_ERROR} Ask the recall prompt in plain text and wait for the learner's explanation.` }], details: { topic: p.topic, answers: [], cancelled: true } };
+			}
+			const res = await fromHost<{ topic: string; answers: Array<{ id: string; response: string | null; rating: string | null; confidence: number | null; skipped: boolean }>; cancelled: boolean }>(
+				ctx, "recall", p, { topic: p.topic, answers: [], cancelled: true },
+			);
+			const lines = [`Recall (${p.topic})${res.cancelled ? " — stopped early" : ""}:`];
+			for (const a of res.answers) {
+				lines.push(`- ${a.id}: ${a.skipped ? "skipped" : `self-rated ${a.rating ?? "unrated"}${a.confidence !== null ? ` (${a.confidence}% conf)` : ""} — "${a.response ?? ""}"`}`);
+			}
+			return { content: [{ type: "text", text: lines.join("\n") }], details: res };
+		},
+	});
+
+	pi.registerTool({
+		name: "spot",
+		label: "Spot the Flaw",
+		description:
+			"Show 2–8 lines (code, proof, or argument) where one line contains a flaw. The learner clicks the flawed line and explains why before reveal.",
+		promptSnippet: "spot(items) — find-the-flaw card over numbered lines",
+		parameters: Type.Object({
+			topic: Type.String(),
+			items: Type.Array(
+				Type.Object({
+					id: Type.String(),
+					prompt: Type.String(),
+					lines: Type.Array(Type.String()),
+					flawIndex: Type.Number({ description: "0-based index of the flawed line." }),
+					explanation: Type.String(),
+				}),
+			),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const p = params as { topic: string; items: Array<{ id: string; prompt: string; lines: string[]; flawIndex: number; explanation: string }> };
+			if (!hostRenders(ctx)) {
+				return { content: [{ type: "text", text: `${NON_TUI_ERROR} Present the numbered lines in plain text and ask which line is flawed.` }], details: { topic: p.topic, answers: [], cancelled: true } };
+			}
+			const res = await fromHost<{ topic: string; answers: Array<{ id: string; selectedIndex: number | null; correct: boolean; reasoning: string | null; confidence: number | null }>; cancelled: boolean }>(
+				ctx, "spot", p, { topic: p.topic, answers: [], cancelled: true },
+			);
+			const lines = [`Spot the flaw (${p.topic})${res.cancelled ? " — stopped early" : ""}:`];
+			for (const a of res.answers) {
+				lines.push(`- ${a.id}: line ${a.selectedIndex !== null ? a.selectedIndex + 1 : "none"} (${a.correct ? "correct" : "wrong"})${a.reasoning ? ` — "${a.reasoning}"` : ""}`);
+			}
+			return { content: [{ type: "text", text: lines.join("\n") }], details: res };
+		},
+	});
+
+	pi.registerTool({
+		name: "order",
+		label: "Causal Order",
+		description:
+			"Give 3–6 steps in canonical causal order. The client shuffles them and asks the learner to put them back in order before reveal.",
+		promptSnippet: "order(items) — arrange steps into causal order",
+		parameters: Type.Object({
+			topic: Type.String(),
+			items: Type.Array(
+				Type.Object({
+					id: Type.String(),
+					prompt: Type.String(),
+					steps: Type.Array(Type.String(), { description: "Steps in the correct causal order." }),
+					explanation: Type.Optional(Type.String()),
+				}),
+			),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const p = params as { topic: string; items: Array<{ id: string; prompt: string; steps: string[]; explanation?: string }> };
+			if (!hostRenders(ctx)) {
+				return { content: [{ type: "text", text: `${NON_TUI_ERROR} Present the shuffled steps in plain text and ask the learner to order them.` }], details: { topic: p.topic, answers: [], cancelled: true } };
+			}
+			const res = await fromHost<{ topic: string; answers: Array<{ id: string; submittedOrder: string[]; correct: boolean; reasoning: string | null }>; cancelled: boolean }>(
+				ctx, "order", p, { topic: p.topic, answers: [], cancelled: true },
+			);
+			const lines = [`Causal order (${p.topic})${res.cancelled ? " — stopped early" : ""}:`];
+			for (const a of res.answers) {
+				lines.push(`- ${a.id}: ${a.correct ? "exact match" : `submitted [${a.submittedOrder.join(" → ")}]`}${a.reasoning ? ` — "${a.reasoning}"` : ""}`);
+			}
+			return { content: [{ type: "text", text: lines.join("\n") }], details: res };
 		},
 	});
 }

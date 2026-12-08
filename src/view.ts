@@ -1,40 +1,67 @@
-import { Component, ItemView, MarkdownRenderer, Modal, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
+import { Component, ItemView, MarkdownRenderer, Modal, Notice, Platform, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import type PiLearnPlugin from './main';
 import { askCard, quizCard, reviewCard } from './cards';
+import { narrowCard, orderCard, recallCard, spotCard } from './cards-extra';
+import { buildCalibrationBrief } from './brief';
+import { confirmResetModal, renderGenericDialog, type DialogAnswer, type PendingDialog } from './dialogs';
+import { renderInteractivePath } from './graph';
+import { buildHeader } from './header';
 import { QUESTIONS_PROTOCOL, THINKING_LEVELS, buildLaunch, learnResources, splitModel } from './launch';
 import { parsePath, pathGraph, progress, resumePoint, sittingPrompt, type Kind, type SittingBrief } from './path';
 import { curationNeighbors, isCuratableNote, isLearningNote, isLearningPath, learningPaths } from './catalog';
 import { organizationIssues } from './organization';
 import { ModelPicker, SessionPicker } from './picker';
-import { PiRpc, modelKey, type LearnSession, type PiEvent, type PiModel } from './rpc';
-import { canFollowNote, renderReply } from './reply';
+import { PiRpc, modelKey, type LearnSession, type PiClient, type PiEvent, type PiModel } from './rpc';
+import { canFollowNote, renderReply, splitStableBlocks } from './reply';
 
 export const VIEW_TYPE = 'pi-learn';
 
 /** Built-in pi tools whose `path` argument names a file they change. */
 const WRITING_TOOLS = new Set(['write', 'edit']);
+const CARD_TOOLS = new Set(['quiz', 'ask', 'narrow', 'recall', 'spot', 'order']);
 
-
-/** One assistant message being streamed: its text and the component its Markdown renders under. */
+/** One assistant message being streamed: completed blocks stay frozen while only the tail re-renders. */
 interface Live {
   el: HTMLElement;
+  stableEl: HTMLElement;
+  tailEl: HTMLElement;
+  renderedStableCount: number;
   text: string;
   component: Component;
+  tailComponent: Component;
   timer: number | null;
+}
+
+interface PendingWrite {
+  rel: string;
+  action: 'created' | 'edited';
+  oldText?: string;
+  newText?: string;
+}
+
+interface TouchedNote {
+  path: string;
+  action: 'created' | 'edited';
+  edits: number;
+  diffs: Array<{ oldText?: string; newText?: string }>;
 }
 
 const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 const CLOSED_MARKER = '<!-- pi-learn:sitting-closed -->';
-type DialogAnswer = { value?: string; confirmed?: boolean; cancelled?: true };
-type PendingDialog = { controller: AbortController; pi: PiRpc; response?: Promise<void> };
 
 export class LearnView extends ItemView {
-  private pi: PiRpc | null = null;
+  private pi: PiClient | null = null;
+  private sessionDiscoveryCheckedFor: PiClient | null = null;
   private streaming = false;
   private kind: Kind = 'teach';
   private live: Live | null = null;
   private components: Component[] = [];
-  private pendingWrites = new Map<string, string>();
+  private pendingWrites = new Map<string, PendingWrite>();
+  private touchedNotes = new Map<string, TouchedNote>();
+  private touchedOpen = false;
+  private budgetMinutes: number | null = null;
+  private sittingStartedAt: number | null = null;
+  private pacingTimer: number | null = null;
   private transcriptVersion = 0;
   private pathFile: TFile | null = null;
   /** The open note when it is not a path note: the concept a sitting starts from. */
@@ -60,6 +87,7 @@ export class LearnView extends ItemView {
   private replyFailed = false;
   private sessions: LearnSession[] = [];
   private sessionFile: string | null = null;
+  private mainSession: LearnSession | null = null;
   private sessionUnavailable = false;
   private sessionPicker: SessionPicker | null = null;
 
@@ -69,26 +97,34 @@ export class LearnView extends ItemView {
   private dotsEl!: HTMLElement;
   private planEl!: HTMLElement;
   private scopeEl!: HTMLElement;
-  private planBtn!: HTMLElement;
+  private planBtn!: HTMLButtonElement;
+  private touchedBtn!: HTMLButtonElement;
+  private touchedEl!: HTMLElement;
+  private timerEl!: HTMLElement;
   private statusEl!: HTMLElement;
+  private tangentBarEl!: HTMLElement;
+  private jumpBtn!: HTMLButtonElement;
   private streamEl!: HTMLElement;
+  private composerEl!: HTMLElement;
+  private steerBadgeEl!: HTMLElement;
   private input!: HTMLTextAreaElement;
   private modelBtn!: HTMLButtonElement;
   private thinkSel!: HTMLSelectElement;
   private meterEl!: HTMLElement;
   private sendBtn!: HTMLButtonElement;
+  private idleBar!: HTMLElement;
   private continueBtn!: HTMLButtonElement;
   private newBtn!: HTMLButtonElement;
   private historyBtn!: HTMLButtonElement;
   private teachBtn!: HTMLButtonElement;
   private practiceBtn!: HTMLButtonElement;
   private curateBtn!: HTMLButtonElement;
+  private moreSel!: HTMLSelectElement;
   private finishBtn!: HTMLButtonElement;
   private planner!: HTMLDetailsElement;
   private targetSel!: HTMLSelectElement;
   private outcomeInput!: HTMLInputElement;
   private minutesInput!: HTMLInputElement;
-  private modeSel!: HTMLSelectElement;
   private startBtn!: HTMLButtonElement;
 
   constructor(leaf: WorkspaceLeaf, private readonly plugin: PiLearnPlugin) {
@@ -114,68 +150,56 @@ export class LearnView extends ItemView {
     root.empty();
     root.addClass('pi-learn');
 
-    // Head: the open path, the mode, and the plan.
-    const head = root.createDiv({ cls: 'pi-learn-head' });
-    const top = head.createDiv({ cls: 'pi-learn-head-row' });
-    this.pathTitleEl = top.createDiv({ cls: 'pi-learn-title' });
-    this.planBtn = top.createEl('button', { cls: 'pi-learn-chip', attr: { 'aria-label': 'Show the path graph' } });
-    setIcon(this.planBtn.createSpan({ cls: 'pi-learn-chip-icon' }), 'git-fork');
-    this.planBtn.createSpan({ text: 'Plan' });
-    this.planBtn.onclick = () => this.togglePlan();
-    this.badgeEl = top.createDiv({ cls: 'pi-learn-badge' });
-    this.dotsEl = head.createDiv({ cls: 'pi-learn-dots' });
-    this.planEl = head.createDiv({ cls: 'pi-learn-plan' });
-    this.planEl.hide();
-    const controls = head.createDiv({ cls: 'pi-learn-sittings', attr: { 'aria-label': 'Sitting controls' } });
-    this.teachBtn = controls.createEl('button', { cls: 'pi-learn-chip', text: 'Teach' });
-    this.teachBtn.onclick = () => void this.startOrContinue('teach');
-    this.practiceBtn = controls.createEl('button', { cls: 'pi-learn-chip', text: 'Practice' });
-    this.practiceBtn.onclick = () => void this.startOrContinue('practice');
-    this.curateBtn = controls.createEl('button', { cls: 'pi-learn-chip', text: 'Curate' });
-    this.curateBtn.onclick = () => void this.startOrContinue('curate');
-    this.finishBtn = controls.createEl('button', { cls: 'pi-learn-chip', text: 'Finish sitting' });
-    this.finishBtn.onclick = () => void this.finishSitting();
-    const sessions = head.createDiv({ cls: 'pi-learn-sittings', attr: { 'aria-label': 'Saved sessions' } });
-    this.continueBtn = sessions.createEl('button', { cls: 'pi-learn-btn mod-cta', text: 'Continue' });
-    this.continueBtn.onclick = () => void this.startOrContinue(this.kind);
-    this.newBtn = sessions.createEl('button', { cls: 'pi-learn-btn', text: 'New session' });
-    this.newBtn.onclick = () => void this.sitting(this.kind, true);
-    this.historyBtn = sessions.createEl('button', { cls: 'pi-learn-btn', text: 'History' });
-    this.historyBtn.onclick = () => void this.showHistory();
-    this.scopeEl = head.createDiv({ cls: 'pi-learn-title-sub' });
-    this.scopeEl.hide();
-    this.planner = head.createEl('details', { cls: 'pi-learn-planner' });
-    this.planner.createEl('summary', { text: 'Session planner' });
-    const field = (label: string) => {
-      const wrapper = this.planner.createEl('label');
-      wrapper.createSpan({ text: label });
-      return wrapper;
-    };
-    this.targetSel = field('Note, path or topic').createEl('select', { attr: { 'aria-label': 'Note, path or topic' } });
+    const header = buildHeader(root, {
+      onTogglePlan: () => void this.togglePlan(),
+      onToggleTouched: () => this.toggleTouched(),
+      onMode: (kind) => void this.startOrContinue(kind),
+      onQuickReview: () => this.plugin.openQuickReview?.(),
+      onFinish: () => void this.finishSitting(),
+      onContinue: () => void this.startOrContinue(this.kind),
+      onNew: () => void this.sitting(this.kind, true),
+      onHistory: () => void this.showHistory(),
+      onTargetChange: () => void this.trackPath(this.app.workspace.getActiveFile()),
+      onStartPlanned: () => void this.sitting(this.kind),
+      onPlannerToggle: (open) => {
+        if (open) {
+          if (this.planOpen) void this.togglePlan(false);
+          if (this.touchedOpen) this.toggleTouched(false);
+        }
+      },
+    });
+    Object.assign(this, header);
     this.refreshTargets();
-    this.targetSel.onchange = () => void this.trackPath(this.app.workspace.getActiveFile());
-    this.outcomeInput = field('Desired outcome').createEl('input', { attr: { type: 'text', placeholder: 'What should become possible?', 'aria-label': 'Desired outcome' } });
-    this.minutesInput = field('Available minutes').createEl('input', { attr: { type: 'number', min: '1', step: '1', placeholder: 'Optional', 'aria-label': 'Available minutes' } });
-    this.modeSel = field('Mode').createEl('select', { attr: { 'aria-label': 'Sitting mode' } });
-    this.modeSel.createEl('option', { text: 'Teach', attr: { value: 'teach' } });
-    this.modeSel.createEl('option', { text: 'Practice', attr: { value: 'practice' } });
-    this.modeSel.createEl('option', { text: 'Curate', attr: { value: 'curate' } });
-    this.modeSel.onchange = () => { this.kind = this.modeSel.value as Kind; void this.trackPath(this.app.workspace.getActiveFile()); this.paintControls(); };
-    this.startBtn = this.planner.createEl('button', { text: 'Start planned sitting', cls: 'mod-cta' });
-    this.startBtn.onclick = () => void this.sitting(this.modeSel.value as Kind);
-    this.statusEl = root.createDiv({ cls: 'pi-learn-status', attr: { role: 'status' } });
-    this.statusEl.hide();
 
-    this.streamEl = root.createDiv({ cls: 'pi-learn-stream' });
+    // Stream wrapper holds the tangent banner, transcript, floating jump-to-latest pill, and live status bar.
+    const streamWrap = root.createDiv({ cls: 'pi-learn-stream-wrap' });
+    this.tangentBarEl = streamWrap.createDiv({ cls: 'pi-learn-tangent-bar' });
+    this.tangentBarEl.hide();
+    this.streamEl = streamWrap.createDiv({ cls: 'pi-learn-stream' });
     this.streamEl.addEventListener('scroll', () => {
       this.stickToBottom = this.streamEl.scrollHeight - this.streamEl.clientHeight - this.streamEl.scrollTop < 48;
+      this.paintJump();
     });
+    this.jumpBtn = streamWrap.createEl('button', {
+      cls: 'pi-learn-jump',
+      attr: { type: 'button', 'aria-label': 'Jump to latest message' },
+    });
+    setIcon(this.jumpBtn.createSpan({ cls: 'pi-learn-chip-icon' }), 'arrow-down');
+    this.jumpBtn.createSpan({ text: 'Latest' });
+    this.jumpBtn.hide();
+    this.jumpBtn.onclick = () => {
+      this.stickToBottom = true;
+      this.scrollDown();
+      this.paintJump();
+    };
+    this.statusEl = streamWrap.createDiv({ cls: 'pi-learn-status', attr: { role: 'status' } });
+    this.statusEl.hide();
     this.emptyState();
 
     // Composer and footer.
     const dock = root.createDiv({ cls: 'pi-learn-dock' });
-    const box = dock.createDiv({ cls: 'pi-learn-composer' });
-    this.input = box.createEl('textarea', {
+    this.composerEl = dock.createDiv({ cls: 'pi-learn-composer' });
+    this.input = this.composerEl.createEl('textarea', {
       cls: 'pi-learn-input',
       attr: { rows: '1', placeholder: 'Name a topic…', 'aria-label': 'Topic or message' },
     });
@@ -186,14 +210,18 @@ export class LearnView extends ItemView {
         void this.send();
       }
     });
-    this.sendBtn = box.createEl('button', { cls: 'pi-learn-send' });
+    this.steerBadgeEl = this.composerEl.createSpan({ cls: 'pi-learn-steer-badge', text: 'Steer' });
+    this.steerBadgeEl.hide();
+    this.sendBtn = this.composerEl.createEl('button', { cls: 'pi-learn-send', attr: { type: 'button' } });
     this.sendBtn.onclick = () => (this.streaming && !this.input.value.trim() ? void this.abort() : void this.send());
 
     const foot = dock.createDiv({ cls: 'pi-learn-foot' });
-    this.modelBtn = foot.createEl('button', { cls: 'pi-learn-chip pi-learn-model', text: 'model', attr: { 'aria-label': 'Choose the model' } });
+    this.modelBtn = foot.createEl('button', { cls: 'pi-learn-chip pi-learn-model', text: 'model', attr: { type: 'button', 'aria-label': 'Choose the model' } });
     this.modelBtn.onclick = () => this.chooseModel();
-    this.thinkSel = foot.createEl('select', { cls: 'pi-learn-select dropdown', attr: { 'aria-label': 'Thinking' } });
-    this.thinkSel.createEl('option', { text: 'thinking', value: '' });
+    const thinkWrap = foot.createDiv({ cls: 'pi-learn-think-chip' });
+    setIcon(thinkWrap.createSpan({ cls: 'pi-learn-chip-icon' }), 'sparkles');
+    this.thinkSel = thinkWrap.createEl('select', { cls: 'pi-learn-select dropdown', attr: { 'aria-label': 'Thinking' } });
+    this.thinkSel.createEl('option', { text: 'off', value: '' });
     this.thinkSel.onchange = () => void this.pickThinking(this.thinkSel.value);
     this.meterEl = foot.createDiv({ cls: 'pi-learn-meter' });
 
@@ -234,6 +262,10 @@ export class LearnView extends ItemView {
   private clearTranscript() {
     this.transcriptVersion++;
     this.pendingWrites.clear();
+    this.touchedNotes.clear();
+    this.touchedOpen = false;
+    this.paintTouched();
+    this.stopPacing();
     if (this.live?.timer !== null && this.live?.timer !== undefined) window.clearTimeout(this.live.timer);
     this.live = null;
     this.activity = null;
@@ -242,7 +274,22 @@ export class LearnView extends ItemView {
     this.components = [];
     this.streamEl.empty();
     this.stickToBottom = true;
+    this.paintJump();
   }
+
+  /** Prefill the composer without sending (used by activities and editor selection). */
+  prefillComposer(text: string) {
+    if (this.disposed || this.sessionUnavailable) return;
+    const existing = this.input.value.trim();
+    this.input.value = existing ? `${existing}\n\n${text}` : text;
+    this.grow();
+    this.input.focus();
+  }
+
+  /** Command-palette entry points. */
+  async startMode(kind: Kind) { await this.startOrContinue(kind); }
+  async openHistory() { await this.showHistory(); }
+  async requestFinish() { await this.finishSitting(); }
 
   /* ───────────── learning path context ───────────── */
 
@@ -267,9 +314,9 @@ export class LearnView extends ItemView {
     this.targetSel.value = file ? file.path : '__new__';
     this.lastTopic = '';
     this.kind = kind;
-    this.modeSel.value = kind;
     this.input.value = '';
     await this.trackPath(file);
+    if (this.planOpen) await this.togglePlan(false);
     this.planner.open = true;
     this.paintControls();
     (file ? this.outcomeInput : this.input).focus();
@@ -306,6 +353,19 @@ export class LearnView extends ItemView {
       : 'Select an existing note to curate; a typed topic must resolve to one anchor.');
   }
 
+  private createTitleButton(label: string, file: TFile | null) {
+    if (!file) {
+      this.pathTitleEl.createDiv({ cls: 'pi-learn-title-name is-none', text: label });
+      return;
+    }
+    const btn = this.pathTitleEl.createEl('button', {
+      cls: 'pi-learn-title-name',
+      text: label,
+      attr: { type: 'button', title: `Open ${file.path}` },
+    });
+    btn.onclick = () => void this.openInMain(file);
+  }
+
   private async paintPath() {
     this.paintScope();
     const seq = ++this.paintSeq;
@@ -314,17 +374,13 @@ export class LearnView extends ItemView {
     this.planBtn.toggle(this.kind !== 'curate' && this.pathFile !== null);
     this.planEl.toggle(this.kind !== 'curate' && this.planOpen);
     if (this.kind === 'curate') {
-      this.pathTitleEl.createDiv({ cls: 'pi-learn-title-name', text: this.curateFile?.basename ?? 'Choose a note to curate' });
+      this.createTitleButton(this.curateFile?.basename ?? 'Choose a note to curate', this.curateFile);
       this.pathTitleEl.createDiv({ cls: 'pi-learn-title-sub', text: 'Slim, connect and organize · one note and its direct links' });
       return;
     }
     const focus = this.focusFile;
     if (!this.pathFile) {
-      const name = this.pathTitleEl.createDiv({
-        cls: `pi-learn-title-name${focus ? '' : ' is-none'}`,
-        text: focus?.basename ?? 'No learning path',
-      });
-      if (focus) name.onclick = () => void this.openInMain(focus);
+      this.createTitleButton(focus?.basename ?? 'No learning path', focus);
       this.pathTitleEl.createDiv({
         cls: 'pi-learn-title-sub',
         text: focus ? 'Not on a learning path · Teach starts from this note' : 'Open a note or a path, or type a topic',
@@ -332,11 +388,7 @@ export class LearnView extends ItemView {
       return;
     }
     const file = this.pathFile;
-    const name = this.pathTitleEl.createDiv({
-      cls: 'pi-learn-title-name',
-      text: file.basename.replace(/\s+—\s+Learning Path$/, ''),
-    });
-    name.onclick = () => void this.openInMain(file);
+    this.createTitleButton(file.basename.replace(/\s+—\s+Learning Path$/, ''), file);
     const markdown = await this.app.vault.cachedRead(file);
     if (seq !== this.paintSeq || this.disposed) return;
     const path = parsePath(markdown);
@@ -348,14 +400,28 @@ export class LearnView extends ItemView {
         text: `${p.held} of ${path.nodes.length} held${focus ? ` · at ${focus.basename}` : next.node ? ` · ${next.reason === 'current' ? 'resume' : 'next'}: ${next.node.label}` : ` · ${next.reason}`}`,
       });
       for (const n of path.nodes) {
-        this.dotsEl.createSpan({ cls: `pi-learn-dot is-${n.state}`, attr: { 'aria-label': `${n.label}: ${n.state}`, title: `${n.label} · ${n.state}` } });
+        const dot = this.dotsEl.createEl('button', {
+          cls: `pi-learn-dot is-${n.state}`,
+          attr: { type: 'button', 'aria-label': `${n.label}: ${n.state}`, title: `${n.label} · ${n.state}` },
+        });
+        dot.onclick = () => void this.openNodeOrPlan(n.label);
       }
     }
     if (this.planOpen) await this.paintPlan(markdown, seq);
   }
 
-  private async togglePlan() {
-    this.planOpen = !this.planOpen;
+  private async openNodeOrPlan(label: string) {
+    const match = this.findNoteByLabel(label);
+    if (match) await this.openInMain(match);
+    else await this.togglePlan(true);
+  }
+
+  private async togglePlan(force?: boolean) {
+    this.planOpen = force ?? !this.planOpen;
+    if (this.planOpen) {
+      this.planner.open = false;
+      if (this.touchedOpen) this.toggleTouched(false);
+    }
     this.planBtn.toggleClass('is-active', this.planOpen);
     this.planEl.toggle(this.planOpen);
     if (this.planOpen && this.pathFile) {
@@ -368,55 +434,191 @@ export class LearnView extends ItemView {
     const graph = pathGraph(markdown);
     if (!graph || seq !== this.paintSeq || this.disposed) return;
     this.planEl.empty();
+    const parsed = parsePath(markdown);
+    if (parsed && parsed.nodes.length) {
+      renderInteractivePath(this.planEl, parsed, {
+        findNote: (label) => this.findNoteByLabel(label),
+        onOpenNote: (file) => void this.openInMain(file),
+        onPlanNode: (file, label, kind) => {
+          if (file) void this.prepare(file, kind);
+          else {
+            this.kind = kind;
+            this.input.value = label;
+            this.planner.open = true;
+            this.paintControls();
+            this.outcomeInput.focus();
+          }
+        },
+        isSittingActive: () => this.sittingActive,
+      });
+      const details = this.planEl.createEl('details', { cls: 'pi-learn-graph-mermaid' });
+      details.createEl('summary', { text: 'Mermaid diagram' });
+      const target = details.createDiv();
+      await MarkdownRenderer.render(this.app, '```mermaid\n' + graph + '```', target, this.pathFile?.path ?? '', this);
+      return;
+    }
     await MarkdownRenderer.render(this.app, '```mermaid\n' + graph + '```', this.planEl, this.pathFile?.path ?? '', this);
+  }
+
+  private findNoteByLabel(label: string): TFile | null {
+    const trimmed = label.trim();
+    if (!trimmed) return null;
+    const direct = this.app.metadataCache.getFirstLinkpathDest?.(trimmed, this.pathFile?.path ?? '');
+    if (direct instanceof TFile) return direct;
+    const lower = trimmed.toLowerCase();
+    return this.app.vault.getMarkdownFiles().find((f) => f.basename.toLowerCase() === lower) ?? null;
+  }
+
+  private toggleTouched(force?: boolean) {
+    this.touchedOpen = force ?? !this.touchedOpen;
+    if (this.touchedOpen) {
+      this.planner.open = false;
+      if (this.planOpen) void this.togglePlan(false);
+    }
+    this.touchedBtn.toggleClass('is-active', this.touchedOpen);
+    this.touchedEl.toggle(this.touchedOpen && this.touchedNotes.size > 0);
+  }
+
+  private paintTouched() {
+    if (!this.touchedBtn || !this.touchedEl) return;
+    const count = this.touchedNotes.size;
+    this.touchedBtn.toggle(count > 0);
+    const badge = this.touchedBtn.querySelector('.pi-learn-touched-count');
+    if (badge) badge.textContent = String(count);
+    this.touchedBtn.setAttr('title', `${count} ${count === 1 ? 'note' : 'notes'} modified in this sitting`);
+    this.touchedEl.empty();
+    if (!count) {
+      this.touchedOpen = false;
+      this.touchedBtn.removeClass('is-active');
+      this.touchedEl.hide();
+      return;
+    }
+    const header = this.touchedEl.createDiv({ cls: 'pi-learn-touched-head', text: `Notes touched this sitting (${count})` });
+    header.setAttr('role', 'heading');
+    for (const entry of this.touchedNotes.values()) {
+      const row = this.touchedEl.createDiv({ cls: 'pi-learn-touched-item' });
+      const top = row.createDiv({ cls: 'pi-learn-touched-row' });
+      const name = top.createEl('button', {
+        cls: 'pi-learn-touched-link',
+        text: entry.path,
+        attr: { type: 'button', title: `Open ${entry.path}` },
+      });
+      name.onclick = () => {
+        const f = this.app.vault.getAbstractFileByPath(entry.path);
+        if (f instanceof TFile) void this.openInMain(f);
+      };
+      top.createSpan({
+        cls: `pi-learn-touched-tag is-${entry.action}`,
+        text: entry.edits > 1 ? `${entry.action} ×${entry.edits}` : entry.action,
+      });
+      const latest = entry.diffs.at(-1);
+      if (latest && (latest.oldText || latest.newText)) {
+        const diff = row.createEl('details', { cls: 'pi-learn-diff' });
+        diff.createEl('summary', { text: 'Preview change' });
+        const box = diff.createDiv({ cls: 'pi-learn-diff-body' });
+        if (latest.oldText) box.createEl('pre', { cls: 'pi-learn-diff-del', text: `- ${latest.oldText.slice(0, 400)}` });
+        if (latest.newText) box.createEl('pre', { cls: 'pi-learn-diff-add', text: `+ ${latest.newText.slice(0, 400)}` });
+      }
+    }
+    this.touchedEl.toggle(this.touchedOpen);
+  }
+
+  private startPacing(minutes: number | undefined) {
+    this.stopPacing();
+    if (!minutes || minutes < 1) return;
+    this.budgetMinutes = minutes;
+    this.sittingStartedAt = Date.now();
+    this.paintPacing();
+    this.pacingTimer = window.setInterval(() => this.paintPacing(), 30_000);
+  }
+
+  private stopPacing() {
+    if (this.pacingTimer !== null) {
+      window.clearInterval(this.pacingTimer);
+      this.pacingTimer = null;
+    }
+    this.budgetMinutes = null;
+    this.sittingStartedAt = null;
+    this.timerEl?.hide();
+    this.finishBtn?.removeClass('is-wrapping-up');
+  }
+
+  private paintPacing() {
+    if (!this.timerEl || !this.budgetMinutes || !this.sittingStartedAt) return;
+    const elapsed = Math.floor((Date.now() - this.sittingStartedAt) / 60_000);
+    const remaining = this.budgetMinutes - elapsed;
+    const wrapping = remaining <= 3;
+    this.timerEl.setText(`${elapsed}/${this.budgetMinutes}m`);
+    this.timerEl.setAttr('title', remaining > 0 ? `${remaining} min remaining in budget` : 'Time budget reached — consider finishing the sitting');
+    this.timerEl.toggleClass('is-warn', wrapping);
+    this.timerEl.show();
+    this.finishBtn?.toggleClass('is-wrapping-up', wrapping && this.sittingActive);
   }
 
   /* ───────────── pi process, models, meter ───────────── */
 
   private vaultPath(): string {
-    return (this.app.vault.adapter as unknown as { getBasePath(): string }).getBasePath();
+    const adapter = this.app.vault.adapter as unknown as { getBasePath?: () => string };
+    return typeof adapter?.getBasePath === 'function' ? adapter.getBasePath() : '';
   }
 
-  private ensurePi(): PiRpc {
+  /** Pi runs as a local process, so a sitting needs Obsidian on the desktop. */
+  private offline(): boolean {
+    return Boolean(Platform?.isMobile);
+  }
+
+  private ensurePi(): PiClient {
     if (this.disposed) throw new Error('Learn is closed');
     if (this.pi?.running) return this.pi;
+    const onEvent = (e: PiEvent) => { if (this.pi === pi) this.onEvent(e); };
+    const onExit = (code: number | null, stderr: string) => {
+      if (this.pi !== pi || this.disposed) return;
+      this.sessionDiscoveryCheckedFor = null;
+      this.cancelDialogs();
+      this.closing = false;
+      this.setStreaming(false);
+      if (code !== 0) this.notice(`pi stopped (exit ${code ?? 'error'}). ${stderr.trim().split('\n').pop() ?? ''}`, true);
+    };
+    if (this.offline()) throw new Error('Pi sittings need Obsidian on the desktop. On this device, use Quick review.');
     const vault = this.vaultPath();
-    const resources = this.plugin.manifest.dir ? learnResources(vault, this.plugin.manifest.dir) : undefined;
+    const resources = this.plugin.manifest?.dir ? learnResources(vault, this.plugin.manifest.dir) : undefined;
     const launch = buildLaunch(this.plugin.settings, vault, process.platform, process.env, resources);
-    const pi = new PiRpc(
-      launch,
-      (e) => { if (this.pi === pi) this.onEvent(e); },
-      (code, stderr) => {
-        if (this.pi !== pi || this.disposed) return;
-        this.cancelDialogs();
-        this.closing = false;
-        this.setStreaming(false);
-        if (code !== 0) this.notice(`pi stopped (exit ${code ?? 'error'}). ${stderr.trim().split('\n').pop() ?? ''}`, true);
-      },
-    );
+    const pi: PiClient = new PiRpc(launch, onEvent, onExit);
     this.pi = pi;
+    this.sessionDiscoveryCheckedFor = null;
     pi.start();
     return pi;
   }
 
   /** Start pi, list its models, and show the current one. */
   private async connect() {
+    if (this.offline()) {
+      this.modelBtn.setText('Offline mode');
+      this.modelBtn.setAttr('title', 'Pi sittings need Obsidian on the desktop');
+      return;
+    }
     const pi = this.ensurePi();
     try {
       const list = await pi.command({ type: 'get_available_models' });
       this.models = (list?.models ?? []).sort((a: PiModel, b: PiModel) => modelKey(a).localeCompare(modelKey(b)));
+      this.plugin.cachedModels = this.models;
       await this.paintModel();
     } catch (err) {
       this.notice(`Could not reach pi: ${(err as Error).message}. Check Settings → Learn.`, true);
     }
   }
 
+  private kindPrefix(kind: Kind = this.kind): 'teach' | 'practice' | 'curate' | 'ingest' | 'synthesize' {
+    return kind;
+  }
+
   /** Apply the model and thinking level remembered for the current kind, then show what pi uses. */
   private async applyKind() {
     const pi = this.ensurePi();
     const s = this.plugin.settings;
-    const model = splitModel(s[`${this.kind}Model`] ?? '');
-    const level = s[`${this.kind}Thinking`];
+    const key = this.kindPrefix();
+    const model = splitModel(s[`${key}Model`] ?? '');
+    const level = s[`${key}Thinking`];
     if (model) await pi.command({ type: 'set_model', ...model }).catch((e) => this.notice(e.message, true));
     if (level) await pi.command({ type: 'set_thinking_level', level }).catch(() => undefined);
     await this.paintModel();
@@ -425,11 +627,12 @@ export class LearnView extends ItemView {
   private async paintModel() {
     const pi = this.ensurePi();
     const state = await pi.command({ type: 'get_state' }).catch(() => null);
+    if (state?.model) this.plugin.cachedDefaultModel = modelKey(state.model);
     this.modelBtn.setText(state?.model?.id ?? 'Choose model');
     this.modelBtn.setAttr('title', state?.model ? modelKey(state.model) : 'Choose the model');
     const levels: string[] = (await pi.command({ type: 'get_available_thinking_levels' }).catch(() => null))?.levels ?? THINKING_LEVELS;
     this.thinkSel.empty();
-    for (const l of levels) this.thinkSel.createEl('option', { text: `thinking ${l}`, value: l });
+    for (const l of levels) this.thinkSel.createEl('option', { text: l, value: l });
     if (state?.thinkingLevel) this.thinkSel.value = state.thinkingLevel;
     await this.paintMeter();
   }
@@ -438,7 +641,8 @@ export class LearnView extends ItemView {
     const model = splitModel(key);
     if (!model) return;
     await this.ensurePi().command({ type: 'set_model', ...model }).catch((e) => this.notice(e.message, true));
-    this.plugin.settings[`${this.kind}Model`] = key;
+    const slot = `${this.kindPrefix()}Model` as const;
+    this.plugin.settings[slot] = key;
     await this.plugin.save();
     await this.paintModel();
   }
@@ -449,19 +653,28 @@ export class LearnView extends ItemView {
 
   private async pickThinking(level: string) {
     await this.ensurePi().command({ type: 'set_thinking_level', level }).catch((e) => this.notice(e.message, true));
-    this.plugin.settings[`${this.kind}Thinking`] = level;
+    const slot = `${this.kindPrefix()}Thinking` as const;
+    this.plugin.settings[slot] = level;
     await this.plugin.save();
   }
 
   private async paintMeter() {
     const stats = await this.pi?.command({ type: 'get_session_stats' }).catch(() => null);
     this.meterEl.empty();
+    this.meterEl.removeClass('is-warn', 'is-danger');
     if (!stats) return;
     const ctx = stats.contextUsage;
-    const used = ctx?.tokens != null && ctx?.contextWindow ? `${compact(ctx.tokens)} / ${compact(ctx.contextWindow)}` : null;
-    const cost = typeof stats.cost === 'number' && stats.cost > 0 ? `$${stats.cost.toFixed(4)}` : null;
-    this.meterEl.setText([used, cost].filter(Boolean).join(' · '));
-    this.meterEl.setAttr('aria-label', 'Context used · estimated API cost of this sitting');
+    const ratio = ctx?.tokens != null && ctx?.contextWindow ? ctx.tokens / ctx.contextWindow : 0;
+    if (ratio >= 0.9) this.meterEl.addClass('is-danger');
+    else if (ratio >= 0.75) this.meterEl.addClass('is-warn');
+    const used = ctx?.tokens != null && ctx?.contextWindow ? `${compact(ctx.tokens)}/${compact(ctx.contextWindow)}` : null;
+    const hasCost = typeof stats.cost === 'number' && stats.cost > 0;
+    const costShort = hasCost ? (stats.cost >= 0.01 ? `$${stats.cost.toFixed(2)}` : `$${stats.cost.toFixed(3)}`) : null;
+    const costExact = hasCost ? `$${stats.cost.toFixed(4)}` : null;
+    this.meterEl.setText([used, costShort].filter(Boolean).join(' · '));
+    const tip = [used && `Context: ${used} (${Math.round(ratio * 100)}%)`, costExact && `Est. cost: ${costExact}`].filter(Boolean).join(' · ');
+    this.meterEl.setAttr('title', tip || 'Context used · estimated API cost of this sitting');
+    this.meterEl.setAttr('aria-label', tip || 'Context used · estimated API cost of this sitting');
   }
 
   /* ───────────── sittings and messages ───────────── */
@@ -473,9 +686,12 @@ export class LearnView extends ItemView {
 
   private async savedSessions(): Promise<LearnSession[]> {
     const pi = this.ensurePi();
-    const commands = await pi.command({ type: 'get_commands' });
-    if (!commands?.commands?.some((command: { name: string }) => command.name === 'learn-sessions')) {
-      throw new Error('Session discovery is not loaded. Reload Learn to load its extension');
+    if (this.sessionDiscoveryCheckedFor !== pi) {
+      const commands = await pi.command({ type: 'get_commands' });
+      if (!commands?.commands?.some((command: { name: string }) => command.name === 'learn-sessions')) {
+        throw new Error('Session discovery is not loaded. Reload Learn to load its extension');
+      }
+      this.sessionDiscoveryCheckedFor = pi;
     }
     this.sessions = [];
     await pi.command({ type: 'prompt', message: '/learn-sessions' });
@@ -534,7 +750,6 @@ export class LearnView extends ItemView {
       this.clearTranscript();
       this.sessionFile = session.path;
       this.kind = session.kind;
-      this.modeSel.value = session.kind;
       this.lastTopic = session.target;
       this.pathFile = null;
       this.focusFile = null;
@@ -580,13 +795,14 @@ export class LearnView extends ItemView {
     } else if (message.role === 'assistant') {
       this.startAssistant();
       this.endAssistant(message, true);
-    } else if (message.role === 'toolResult' && (message.toolName === 'ask' || message.toolName === 'quiz')) {
-      const receipt = this.streamEl.createEl('details', { cls: 'pi-learn-card-archive' });
+    } else if (message.role === 'toolResult' && CARD_TOOLS.has(message.toolName)) {
+      const card = this.streamEl.createDiv({ cls: 'pi-learn-card is-done is-restored' });
+      const receipt = card.createEl('details', { cls: 'pi-learn-card-archive is-neutral' });
       receipt.createEl('summary', { text: `Saved ${message.toolName} result · read-only` });
       const component = new Component();
       component.load();
       this.components.push(component);
-      void renderReply(this.app, content, receipt.createDiv(), this.pathFile?.path ?? '', component, 'plain');
+      void renderReply(this.app, content, receipt.createDiv({ cls: 'pi-learn-restored-body' }), this.pathFile?.path ?? '', component, 'plain');
     }
   }
 
@@ -594,7 +810,7 @@ export class LearnView extends ItemView {
     if (this.transitioning || this.disposed || this.stopping) return;
     const topic = this.input.value.trim() || (!this.pathFile && !this.focusFile ? this.lastTopic : '');
     const path = kind !== 'curate' && this.pathFile ? `[[${this.pathFile.path.replace(/\.md$/, '')}]]` : null;
-    const focusFile = kind === 'curate' ? this.curateFile : this.focusFile;
+    const focusFile = kind === 'curate' || kind === 'ingest' ? this.curateFile : this.focusFile;
     const focus = focusFile ? `[[${focusFile.path.replace(/\.md$/, '')}]]` : null;
     if (!path && !focus && !topic) {
       this.input.focus();
@@ -611,11 +827,13 @@ export class LearnView extends ItemView {
     this.transitioning = true;
     this.paintControls();
     try {
-      if (kind === 'curate' && focusFile) {
+      if ((kind === 'curate' || kind === 'synthesize') && focusFile) {
         const neighbors = curationNeighbors(this.app, focusFile);
         const scope = new Set([focusFile.path, ...neighbors.map((file) => file.path)]);
         brief.related = neighbors.map((file) => `[[${file.path.replace(/\.md$/, '')}]]`);
-        brief.structure = organizationIssues(this.app).filter((issue) => scope.has(issue.file.path)).map((issue) => `${issue.file.path}: ${issue.message}`);
+        if (kind === 'curate') {
+          brief.structure = organizationIssues(this.app).filter((issue) => scope.has(issue.file.path)).map((issue) => `${issue.file.path}: ${issue.message}`);
+        }
       }
       if (kind === 'teach' && this.pathFile && !this.focusFile) {
         const graph = parsePath(await this.app.vault.cachedRead(this.pathFile));
@@ -628,6 +846,10 @@ export class LearnView extends ItemView {
       }
       if (this.sittingActive && !explicitNew && !(await this.confirmReset())) return;
       if (this.disposed) return;
+      if (kind === 'teach' || kind === 'practice') {
+        const cal = await buildCalibrationBrief(this.app, this.pathFile, focusFile);
+        if (cal.length) brief.calibration = cal;
+      }
       const pi = this.ensurePi();
       if ((this.streaming || this.dialogs.size) && !(await this.abort())) return;
       const result = await pi.command({ type: 'new_session' });
@@ -641,7 +863,6 @@ export class LearnView extends ItemView {
       this.clearTranscript();
       this.sessionFile = null;
       this.kind = kind;
-      this.modeSel.value = kind;
       const target = (kind === 'curate' ? focusFile?.path : this.pathFile?.path ?? focusFile?.path) ?? topic;
       await pi.command({ type: 'set_session_name', name: `Learn · ${kind} · ${target}` });
       await this.applyKind();
@@ -657,6 +878,7 @@ export class LearnView extends ItemView {
     this.clearTranscript();
     this.sittingActive = true;
     this.sessionUnavailable = false;
+    this.startPacing(brief.minutes);
     this.paintScope();
     this.planner.open = false;
     this.lastTopic = topic;
@@ -664,7 +886,8 @@ export class LearnView extends ItemView {
     this.paintBadge();
     this.paintControls();
     const label = focusFile?.basename ?? this.pathFile?.basename.replace(/\s+—\s+Learning Path$/, '') ?? topic;
-    this.divider(`${kind === 'teach' ? 'Teaching' : kind === 'curate' ? 'Curation' : 'Practice'} · ${label}`);
+    const modeTitle = kind === 'teach' ? 'Teaching' : kind === 'curate' ? 'Curation' : kind === 'ingest' ? 'Ingest' : kind === 'synthesize' ? 'Synthesis' : 'Practice';
+    this.divider(`${modeTitle} · ${label}`);
     this.input.value = '';
     this.grow();
     await this.prompt(sittingPrompt(kind, path, focus, topic, brief), null);
@@ -707,23 +930,7 @@ export class LearnView extends ItemView {
   }
 
   private confirmReset(): Promise<boolean> {
-    return new Promise((resolve) => {
-      const modal = new Modal(this.app);
-      let reset = false;
-      modal.titleEl.setText('Start a new sitting?');
-      modal.contentEl.createEl('p', { text: 'This sitting has not finished. Keep it and use Finish sitting to close it, or start fresh without completing its closing procedure. Notes already written remain.' });
-      const actions = modal.contentEl.createDiv({ cls: 'pi-learn-actions' });
-      const keep = actions.createEl('button', { text: 'Keep sitting', cls: 'mod-cta' });
-      keep.onclick = () => modal.close();
-      actions.createEl('button', { text: 'Start fresh' }).onclick = () => { reset = true; modal.close(); };
-      modal.onClose = () => {
-        if (this.resetModal === modal) this.resetModal = null;
-        resolve(reset);
-      };
-      this.resetModal = modal;
-      modal.open();
-      keep.focus();
-    });
+    return confirmResetModal(this.app, (modal) => { this.resetModal = modal; });
   }
 
   private async finishSitting() {
@@ -788,6 +995,7 @@ export class LearnView extends ItemView {
         if (this.closing) {
           if (this.closeConfirmed && !this.closeFailed && this.dialogs.size === 0) {
             this.sittingActive = false;
+            this.stopPacing();
             this.divider('Sitting closed · choose Teach or Practice to start fresh');
           }
           this.closing = false;
@@ -817,13 +1025,26 @@ export class LearnView extends ItemView {
         this.toolStarted(e.toolCallId, e.toolName, e.args ?? {});
         break;
       case 'tool_execution_end': {
-        const path = this.pendingWrites.get(e.toolCallId);
+        const write = this.pendingWrites.get(e.toolCallId);
         this.pendingWrites.delete(e.toolCallId);
         if (e.isError) {
           if (this.closing) this.closeFailed = true;
           this.toolLine('alert-triangle', `${e.toolName} failed`, 'is-error');
-        } else if (path && !this.stopping && this.plugin.settings.followEdits) {
-          void this.follow(path);
+        } else if (write) {
+          const existing = this.touchedNotes.get(write.rel);
+          if (existing) {
+            existing.edits++;
+            if (write.oldText || write.newText) existing.diffs.push({ oldText: write.oldText, newText: write.newText });
+          } else {
+            this.touchedNotes.set(write.rel, {
+              path: write.rel,
+              action: write.action,
+              edits: 1,
+              diffs: write.oldText || write.newText ? [{ oldText: write.oldText, newText: write.newText }] : [],
+            });
+          }
+          this.paintTouched();
+          if (!this.stopping && this.plugin.settings.followEdits) void this.follow(write.rel);
         }
         break;
       }
@@ -839,10 +1060,14 @@ export class LearnView extends ItemView {
   private startAssistant() {
     this.setStatus('');
     const el = this.streamEl.createDiv({ cls: 'pi-learn-msg is-assistant markdown-rendered' });
+    const stableEl = el.createDiv({ cls: 'pi-learn-msg-stable' });
+    const tailEl = el.createDiv({ cls: 'pi-learn-msg-tail' });
     const component = new Component();
+    const tailComponent = new Component();
     component.load();
-    this.components.push(component);
-    this.live = { el, text: '', component, timer: null };
+    tailComponent.load();
+    this.components.push(component, tailComponent);
+    this.live = { el, stableEl, tailEl, renderedStableCount: 0, text: '', component, tailComponent, timer: null };
   }
 
   private scheduleRender() {
@@ -857,13 +1082,51 @@ export class LearnView extends ItemView {
   private async renderLive(live: Live, mode: 'stream' | 'final' | 'history' = 'stream') {
     const index = this.components.indexOf(live.component);
     if (this.disposed || index < 0) return;
+
+    if (mode === 'stream') {
+      const { stable, tail } = splitStableBlocks(live.text);
+      const pending: Promise<void>[] = [];
+      for (let i = live.renderedStableCount; i < stable.length; i++) {
+        const blockEl = live.stableEl.createDiv();
+        pending.push(
+          renderReply(this.app, stable[i], blockEl, this.pathFile?.path ?? '', live.component, 'stream'),
+        );
+      }
+      live.renderedStableCount = stable.length;
+
+      const tailIdx = this.components.indexOf(live.tailComponent);
+      live.tailComponent.unload();
+      const nextTail = live.tailComponent = new Component();
+      nextTail.load();
+      if (tailIdx >= 0) this.components[tailIdx] = nextTail;
+      else this.components.push(nextTail);
+      live.tailEl.empty();
+      if (tail) {
+        pending.push(
+          renderReply(this.app, tail, live.tailEl.createDiv(), this.pathFile?.path ?? '', nextTail, 'stream'),
+        );
+      }
+      await Promise.all(pending);
+      if (!this.disposed && this.components.includes(live.component)) this.scrollDown();
+      return;
+    }
+
+    // Final or history render: single clean pass that also mounts interactive activities.
     live.component.unload();
+    live.tailComponent.unload();
     const component = live.component = new Component();
     component.load();
     this.components[index] = component;
     live.el.empty();
-    // An earlier async Markdown render can only complete in its own detached node.
-    await renderReply(this.app, live.text, live.el.createDiv(), this.pathFile?.path ?? '', component, mode);
+    await renderReply(
+      this.app,
+      live.text,
+      live.el.createDiv(),
+      this.pathFile?.path ?? '',
+      component,
+      mode,
+      (summary) => this.prefillComposer(summary),
+    );
     if (!this.disposed && this.components.includes(component)) this.scrollDown();
   }
 
@@ -891,7 +1154,83 @@ export class LearnView extends ItemView {
     }
     this.activity = null;
     const completed = message.stopReason === 'stop' || (restored && message.stopReason == null);
-    void this.renderLive(live, completed ? (restored ? 'history' : 'final') : 'stream');
+    const snapshotText = live.text;
+    void this.renderLive(live, completed ? (restored ? 'history' : 'final') : 'stream').then(() => {
+      if (completed && !restored && !this.disposed && live.el.isConnected && !this.mainSession) {
+        this.attachTangentAction(live.el, snapshotText);
+      }
+    });
+  }
+
+  private attachTangentAction(msgEl: HTMLElement, text: string) {
+    const bar = msgEl.createDiv({ cls: 'pi-learn-msg-actions' });
+    const copyBtn = bar.createEl('button', { cls: 'pi-learn-chip pi-learn-copy-btn', text: 'Copy', attr: { type: 'button', title: 'Copy reply as Markdown' } });
+    setIcon(copyBtn.createSpan({ cls: 'pi-learn-chip-icon' }), 'copy');
+    copyBtn.onclick = () => {
+      void navigator.clipboard?.writeText(text).then(() => {
+        copyBtn.setText('Copied');
+        window.setTimeout(() => { if (copyBtn.isConnected) copyBtn.setText('Copy'); }, 1500);
+      }).catch(() => this.notice('Could not copy to clipboard.', true));
+    };
+    const btn = bar.createEl('button', { cls: 'pi-learn-chip pi-learn-tangent-btn', text: 'Explore tangent', attr: { type: 'button', title: 'Branch into a side question without cluttering the main sitting' } });
+    setIcon(btn.createSpan({ cls: 'pi-learn-chip-icon' }), 'git-branch');
+    btn.onclick = () => void this.startTangent(text);
+  }
+
+  private async startTangent(excerpt: string) {
+    if (this.transitioning || this.disposed || this.stopping || this.streaming) return;
+    this.transitioning = true;
+    this.paintControls();
+    try {
+      const pi = this.ensurePi();
+      const state = await pi.command({ type: 'get_state' }).catch(() => null);
+      const returnPath = this.sessionFile ?? state?.sessionFile ?? null;
+      const target = this.target(this.kind) || 'Main sitting';
+      if (returnPath) {
+        this.mainSession = {
+          path: returnPath,
+          modified: new Date().toISOString(),
+          messageCount: 1,
+          kind: this.kind,
+          target,
+        };
+      }
+      const result = await pi.command({ type: 'new_session' });
+      if (result?.cancelled || this.disposed) {
+        this.mainSession = null;
+        return;
+      }
+      this.clearTranscript();
+      this.sittingActive = true;
+      this.paintTangentBanner();
+      const snippet = excerpt.replace(/\s+/g, ' ').trim().slice(0, 220);
+      this.divider(`Tangent branch · ${target}`);
+      this.prefillComposer(`Side question about: "${snippet}"\n\n`);
+    } catch (err) {
+      this.mainSession = null;
+      this.notice(`Could not open tangent: ${(err as Error).message}`, true);
+    } finally {
+      this.transitioning = false;
+      this.paintControls();
+    }
+  }
+
+  private paintTangentBanner() {
+    if (!this.tangentBarEl) return;
+    this.tangentBarEl.empty();
+    if (!this.mainSession) {
+      this.tangentBarEl.hide();
+      return;
+    }
+    this.tangentBarEl.createSpan({ text: `Tangent off ${this.mainSession.target}` });
+    const back = this.tangentBarEl.createEl('button', { cls: 'pi-learn-chip', text: 'Return to main sitting', attr: { type: 'button' } });
+    back.onclick = () => {
+      const target = this.mainSession;
+      this.mainSession = null;
+      this.paintTangentBanner();
+      if (target) void this.resumeSession(target);
+    };
+    this.tangentBarEl.show();
   }
 
   private showReplyError(raw: string) {
@@ -909,7 +1248,7 @@ export class LearnView extends ItemView {
     error.createEl('p', { text: reason });
     error.createEl('p', { cls: 'pi-learn-error-help', text: 'Choose an available model, then send your message again or retry Finish sitting.' });
     const actions = error.createDiv({ cls: 'pi-learn-error-actions' });
-    actions.createEl('button', { text: 'Choose model' }).onclick = () => this.chooseModel();
+    actions.createEl('button', { text: 'Choose model', attr: { type: 'button' } }).onclick = () => this.chooseModel();
     const details = actions.createEl('details');
     details.createEl('summary', { text: 'Technical details' });
     details.createEl('pre', { text: raw });
@@ -917,11 +1256,18 @@ export class LearnView extends ItemView {
   }
 
   private toolStarted(id: string | undefined, name: string, args: Record<string, any>) {
-    if (name === 'quiz' || name === 'ask') return; // their card arrives as a dialog
+    if (CARD_TOOLS.has(name)) return; // their card arrives as a dialog
     if (WRITING_TOOLS.has(name) && typeof args.path === 'string') {
       const rel = this.vaultRelative(args.path);
       this.toolLine(name === 'write' ? 'file-plus' : 'pencil', rel ?? args.path);
-      if (id && rel && this.plugin.settings.followEdits) this.pendingWrites.set(id, rel);
+      if (id && rel) {
+        this.pendingWrites.set(id, {
+          rel,
+          action: name === 'write' ? 'created' : 'edited',
+          oldText: typeof args.oldText === 'string' ? args.oldText : undefined,
+          newText: typeof args.newText === 'string' ? args.newText : typeof args.content === 'string' ? args.content : undefined,
+        });
+      }
       return;
     }
     if (name === 'read' && typeof args.path === 'string') {
@@ -1029,10 +1375,17 @@ export class LearnView extends ItemView {
               ? reviewCard(slot, params, md, signal)
               : widget === 'ask'
                 ? askCard(slot, params, md, signal)
-                : Promise.resolve(null);
+                : widget === 'narrow'
+                  ? narrowCard(slot, params, md, signal)
+                  : widget === 'recall'
+                    ? recallCard(slot, params, md, signal)
+                    : widget === 'spot'
+                      ? spotCard(slot, params, md, signal)
+                      : widget === 'order'
+                        ? orderCard(slot, params, md, signal)
+                        : Promise.resolve(null);
         const completion = response.then((result) => {
           this.replyDialog(e.id, dialog!, result === null ? { cancelled: true } : { value: JSON.stringify(result) });
-
         });
         if (widget === 'ask') dialog!.response = completion;
         await completion;
@@ -1050,7 +1403,12 @@ export class LearnView extends ItemView {
       case 'confirm':
       case 'input':
       case 'editor':
-        this.genericDialog(e, dialog!);
+        renderGenericDialog(this.streamEl, e, dialog!, {
+          isCurrent: () => this.dialogs.get(e.id) === dialog,
+          reply: (answer) => this.replyDialog(e.id, dialog!, answer),
+          reveal: (el) => this.revealPending(el),
+          scrollDown: () => this.scrollDown(),
+        });
         break;
       case 'notify':
         this.notice(e.message ?? '', e.notifyType === 'error');
@@ -1069,76 +1427,32 @@ export class LearnView extends ItemView {
     }
   }
 
-  /** A plain inline dialog for every other extension request. */
-  private genericDialog(e: PiEvent, dialog: PendingDialog) {
-    const card = this.streamEl.createEl('details', { cls: 'pi-learn-card' });
-    card.open = true;
-    this.revealPending(card);
-    const summary = card.createEl('summary', { cls: 'pi-learn-card-label', text: e.title?.split('\n')[0] ?? 'Question' });
-    const body = card.createDiv({ cls: 'pi-learn-card-body' });
-    if (e.title?.includes('\n')) body.createEl('pre', { cls: 'pi-learn-context', text: e.title });
-    if (e.message) body.createDiv({ cls: 'pi-learn-context', text: e.message });
-    let expiry: number | null = null;
-    const clearExpiry = () => { if (expiry !== null) window.clearTimeout(expiry); expiry = null; };
-    const disable = () => {
-      card.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>('button,input,textarea').forEach((el) => { el.disabled = true; });
-    };
-    const cancel = () => {
-      clearExpiry();
-      disable();
-      summary.setText('Request cancelled · nothing approved');
-      card.open = false;
-    };
-    dialog.controller.signal.addEventListener('abort', cancel, { once: true });
-    const done = (answer: DialogAnswer, label: string) => {
-      if (this.dialogs.get(e.id) !== dialog) return;
-      clearExpiry();
-      dialog.controller.signal.removeEventListener('abort', cancel);
-      disable();
-      this.replyDialog(e.id, dialog, answer);
-      summary.setText(`Answered: ${label} · sent to pi`);
-      card.open = false;
-    };
-    if (typeof e.timeout === 'number' && Number.isFinite(e.timeout) && e.timeout > 0) {
-      expiry = window.setTimeout(() => {
-        if (this.dialogs.get(e.id) !== dialog) return;
-        dialog.controller.abort();
-        this.replyDialog(e.id, dialog, { cancelled: true });
-        summary.setText('Request expired · nothing approved');
-      }, e.timeout);
-    }
-    if (e.method === 'select') {
-      const list = body.createDiv({ cls: 'pi-learn-options' });
-      for (const option of e.options ?? []) {
-        list.createEl('button', { cls: 'pi-learn-option', text: option }).onclick = () => done({ value: option }, option);
-      }
-    } else if (e.method === 'confirm') {
-      const actions = body.createDiv({ cls: 'pi-learn-actions' });
-      actions.createEl('button', { cls: 'pi-learn-btn', text: 'No' }).onclick = () => done({ confirmed: false }, 'No');
-      actions.createEl('button', { cls: 'pi-learn-btn mod-cta', text: 'Yes' }).onclick = () => done({ confirmed: true }, 'Yes');
-    } else {
-      const field = body.createEl('textarea', { cls: 'pi-learn-field', attr: { placeholder: e.placeholder ?? '' } });
-      field.value = e.prefill ?? '';
-      const actions = body.createDiv({ cls: 'pi-learn-actions' });
-      actions.createEl('button', { cls: 'pi-learn-btn', text: 'Cancel' }).onclick = () => done({ cancelled: true }, 'Cancelled');
-      actions.createEl('button', { cls: 'pi-learn-btn mod-cta', text: 'Send' }).onclick = () =>
-        done({ value: field.value }, field.value.split('\n')[0] || '(empty)');
-    }
-    this.scrollDown();
-  }
-
   /* ───────────── small pieces ───────────── */
 
   private emptyState() {
     const empty = this.streamEl.createDiv({ cls: 'pi-learn-empty' });
-    empty.createDiv({ cls: 'pi-learn-empty-title', text: 'Teach, practice or curate' });
-    empty.createDiv({ cls: 'pi-learn-empty-note', text: 'Continue the selected track, start a New session, or open History.' });
-    empty.createDiv({ cls: 'pi-learn-empty-note', text: 'Conversations are saved in pi. Notes carry learning progress. Time and depth are optional.' });
+    const icon = empty.createDiv({ cls: 'pi-learn-empty-icon' });
+    setIcon(icon, 'graduation-cap');
+    const mobileOffline = this.offline();
+    empty.createDiv({ cls: 'pi-learn-empty-title', text: mobileOffline ? 'Ready for offline review' : 'Teach, practice or curate' });
+    if (mobileOffline) {
+      empty.createDiv({
+        cls: 'pi-learn-empty-note',
+        text: 'Quick review works on this device. Pi sittings need Obsidian on the desktop.',
+      });
+      const qr = empty.createEl('button', { cls: 'pi-learn-btn mod-cta', text: 'Quick review due claims', attr: { type: 'button' } });
+      qr.onclick = () => this.plugin.openQuickReview?.();
+    } else {
+      empty.createDiv({ cls: 'pi-learn-empty-note', text: 'Continue the selected track, start a New session, or open History.' });
+      empty.createDiv({ cls: 'pi-learn-empty-note', text: 'Conversations are saved in pi. Notes carry learning progress. Time and depth are optional.' });
+    }
   }
 
   private paintBadge() {
     this.badgeEl.empty();
     this.badgeEl.toggleClass('is-busy', this.streaming);
+    this.badgeEl.toggleClass('is-error', this.replyFailed);
+    this.badgeEl.toggleClass('is-active', this.sittingActive && !this.streaming && !this.replyFailed);
     this.badgeEl.createSpan({ cls: 'pi-learn-spinner' });
     this.badgeEl.createSpan({ text: this.replyFailed ? 'Reply failed' : this.closing ? 'Finishing' : this.streaming ? 'Working' : this.sittingActive ? 'Your turn' : 'Ready' });
   }
@@ -1179,12 +1493,14 @@ export class LearnView extends ItemView {
   private paintControls() {
     this.paintScope();
     if (!this.sendBtn) return;
+    this.contentEl.toggleClass('is-active-sitting', this.sittingActive);
     const locked = this.transitioning || this.stopping || this.disposed;
     const planningLocked = locked || this.sittingActive;
-    for (const field of [this.targetSel, this.outcomeInput, this.minutesInput, this.modeSel, this.startBtn]) {
+    for (const field of [this.targetSel, this.outcomeInput, this.minutesInput, this.startBtn]) {
       field.disabled = planningLocked;
       field.title = this.sittingActive ? 'Finish the current sitting before planning another' : '';
     }
+    this.idleBar.toggle(!this.sittingActive);
     this.continueBtn.disabled = locked || this.closing || this.streaming;
     this.newBtn.disabled = locked || this.closing;
     this.historyBtn.disabled = locked || this.closing || this.streaming;
@@ -1195,16 +1511,23 @@ export class LearnView extends ItemView {
     this.teachBtn.disabled = locked || this.closing;
     this.practiceBtn.disabled = locked || this.closing;
     this.curateBtn.disabled = locked || this.closing;
+    if (this.moreSel) this.moreSel.disabled = locked || this.closing;
     this.teachBtn.setAttr('aria-pressed', String(this.kind === 'teach'));
     this.practiceBtn.setAttr('aria-pressed', String(this.kind === 'practice'));
     this.curateBtn.setAttr('aria-pressed', String(this.kind === 'curate'));
+    this.finishBtn.toggle(this.sittingActive);
     this.finishBtn.disabled = locked || !this.sittingActive || this.closing;
     this.finishBtn.setAttr('title', !this.sittingActive ? 'Start a sitting first' : this.closing ? 'Saving learning records and the next step' : 'Complete the skill’s closing procedure and save its learning records');
     this.finishBtn.setText(this.closing ? 'Finishing…' : 'Finish sitting');
     this.sendBtn.disabled = locked || this.sessionUnavailable;
     this.input.disabled = this.sessionUnavailable;
-    const stop = this.streaming && !this.input.value.trim();
-    const label = stop ? 'Stop generating' : this.streaming ? 'Send steering message (Enter)' : this.sittingActive ? 'Send message (Enter)' : `Start ${this.kind === 'teach' ? 'teaching' : this.kind === 'curate' ? 'curation' : 'practice'} (Enter)`;
+    const hasDraft = Boolean(this.input.value.trim());
+    const steering = this.streaming && hasDraft;
+    const stop = this.streaming && !hasDraft;
+    this.composerEl.toggleClass('is-steering', steering);
+    this.steerBadgeEl.toggle(steering);
+    const kindVerb = this.kind === 'teach' ? 'teaching' : this.kind === 'curate' ? 'curation' : this.kind === 'ingest' ? 'ingestion' : this.kind === 'synthesize' ? 'synthesis' : 'practice';
+    const label = stop ? 'Stop generating' : steering ? 'Send steering message (Enter)' : this.sittingActive ? 'Send message (Enter)' : `Start ${kindVerb} (Enter)`;
     setIcon(this.sendBtn, stop ? 'square' : 'arrow-up');
     this.sendBtn.setAttr('aria-label', label);
     this.sendBtn.setAttr('title', label);
@@ -1217,11 +1540,18 @@ export class LearnView extends ItemView {
     this.paintBadge();
     if (!on) this.setStatus('');
     this.paintControls();
+    this.paintJump();
   }
 
   private setStatus(text: string) {
     this.statusEl.setText(text);
     this.statusEl.toggle(Boolean(text));
+  }
+
+  private paintJump() {
+    if (!this.jumpBtn) return;
+    const show = !this.stickToBottom && this.streamEl.scrollHeight > this.streamEl.clientHeight + 60;
+    this.jumpBtn.toggle(show);
   }
 
   private notice(text: string, error = false) {
@@ -1233,9 +1563,11 @@ export class LearnView extends ItemView {
     this.stickToBottom = true;
     el.scrollIntoView?.({ block: 'nearest' });
     this.scrollDown();
+    this.paintJump();
   }
 
   private scrollDown() {
     if (this.stickToBottom) this.streamEl.scrollTop = this.streamEl.scrollHeight;
+    else this.paintJump();
   }
 }

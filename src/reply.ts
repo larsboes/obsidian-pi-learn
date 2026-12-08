@@ -47,6 +47,7 @@ export function canFollowNote(text: string): boolean {
 export async function renderReply(
   app: App, text: string, el: HTMLElement, sourcePath: string, component: Component,
   mode: 'plain' | 'stream' | 'final' | 'history',
+  onObserve?: (summary: string) => void,
 ): Promise<void> {
   const pending: Promise<void>[] = [];
   let activityShown = false;
@@ -55,12 +56,13 @@ export async function renderReply(
       if (!part.text.trim()) continue;
       const prose = el.createDiv();
       pending.push(MarkdownRenderer.render(app, inertMarkdown(part.text), prose, sourcePath, component)
+        .then(() => wireInternalLinks(app, prose, sourcePath))
         .catch(() => { prose.textContent = part.text; }));
     } else if (part.info === 'learn-activity' && mode !== 'plain') {
       if (mode === 'stream') continue;
       const activity = part.closed && !activityShown ? parseActivity(part.text) : null;
       if (activity) {
-        renderActivity(el, activity, mode === 'history');
+        renderActivity(el, activity, mode === 'history', onObserve);
         activityShown = true;
       } else el.createEl('p', { cls: 'pi-learn-experiment-assumptions', text: 'Experiment unavailable. Continue with the written explanation.' });
     } else {
@@ -69,4 +71,67 @@ export async function renderReply(
     }
   }
   await Promise.all(pending);
+}
+
+/**
+ * Split streaming Markdown into completed top-level blocks and a single active tail.
+ * Completed blocks are separated by blank lines outside fenced code blocks, so they
+ * can be rendered once and frozen in the DOM while only the tail re-renders.
+ */
+export function splitStableBlocks(source: string): { stable: string[]; tail: string } {
+  const stable: string[] = [];
+  let current: string[] = [];
+  let fenceMarker: string | null = null;
+
+  for (const line of source.split(/\r?\n/)) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMarker) {
+      current.push(line);
+      if (fence && fence[1][0] === fenceMarker[0] && fence[1].length >= fenceMarker.length && !fence[2].trim()) {
+        fenceMarker = null;
+      }
+      continue;
+    }
+    if (fence && (fence[1][0] === '~' || !fence[2].includes('`'))) {
+      fenceMarker = fence[1];
+      current.push(line);
+      continue;
+    }
+    if (!line.trim()) {
+      if (current.length) {
+        stable.push(current.join('\n'));
+        current = [];
+      }
+    } else {
+      current.push(line);
+    }
+  }
+
+  // Keep the last block in `tail` if there is no trailing blank line (still streaming).
+  if (current.length) {
+    return { stable, tail: current.join('\n') };
+  }
+  return { stable, tail: '' };
+}
+
+/** Enable Obsidian native hover previews and click-to-open for wikilinks rendered in chat replies. */
+function wireInternalLinks(app: App, root: HTMLElement, sourcePath: string) {
+  root.querySelectorAll<HTMLAnchorElement>('a.internal-link').forEach((link) => {
+    const href = link.getAttribute('data-href') ?? link.getAttribute('href');
+    if (!href) return;
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      void app.workspace.openLinkText?.(href, sourcePath, event.metaKey || event.ctrlKey);
+    });
+    link.addEventListener('mouseover', (event) => {
+      app.workspace.trigger?.('hover-link', {
+        event,
+        source: 'pi-learn',
+        hoverParent: root,
+        targetEl: link,
+        linktext: href,
+        sourcePath,
+      });
+    });
+  });
 }

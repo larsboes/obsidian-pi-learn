@@ -28,14 +28,18 @@ class Modal {
 }
 mock.module('obsidian', () => ({
   Component, MarkdownRenderChild, ItemView, TFile, Modal,
+  Platform: { isMobile: false, isDesktopApp: true, isWin: false },
+  MarkdownView: class extends ItemView {},
   Notice: class { constructor(text: string) { notices.push(text); } },
   FuzzySuggestModal: class extends Modal { setPlaceholder() {} },
   MarkdownRenderer: { async render(_app: unknown, text: string, el: HTMLElement) { markdown(el, text); } },
   setIcon(el: HTMLElement, icon: string) { el.setAttribute('data-icon', icon); },
 }));
 const { LearnView } = await import('../src/view');
-const { LearningHub } = await import('../src/hub');
+const { LearningHub, rankDueClaims } = await import('../src/hub');
+const { inspectNoteForLens } = await import('../src/lens');
 const { OrganizationReview, organizationIssues } = await import('../src/organization');
+const { splitStableBlocks } = await import('../src/reply');
 const views: any[] = [];
 
 async function fixture() {
@@ -628,6 +632,72 @@ describe('reading position', () => {
     view.streamEl.dispatchEvent(new Event('scroll'));
     view.scrollDown();
     expect(view.streamEl.scrollTop).toBe(1000);
+    expect(view.jumpBtn.style.display).toBe('none');
+  });
+
+  test('header adapts between idle and active sittings and keeps Plan and Planner mutually exclusive', async () => {
+    const f = await fixture();
+    const { file } = addPath(f);
+    await f.view.trackPath(file);
+    expect(f.view.finishBtn.style.display).toBe('none');
+    expect(f.view.idleBar.style.display).toBe('');
+    await f.view.togglePlan(true);
+    expect(f.view.planOpen).toBe(true);
+    f.view.planner.open = true;
+    f.view.planner.dispatchEvent(new Event('toggle'));
+    await flush();
+    expect(f.view.planOpen).toBe(false);
+    await start(f);
+    expect(f.view.finishBtn.style.display).toBe('');
+    expect(f.view.idleBar.style.display).toBe('none');
+  });
+
+  test('notes touched drawer records successful writes with diff preview and pacing timer tracks budget', async () => {
+    const f = await fixture();
+    const { file } = addPath(f);
+    await f.view.prepare(file, 'teach');
+    f.view.minutesInput.value = '20';
+    await f.view.sitting('teach');
+    expect(f.view.timerEl.textContent).toBe('0/20m');
+    expect(f.view.timerEl.style.display).toBe('');
+    f.view.onEvent({ type: 'tool_execution_start', toolCallId: 'e1', toolName: 'edit', args: { path: 'Knowledge/Foo.md', oldText: 'Old line', newText: 'New line' } });
+    f.view.onEvent({ type: 'tool_execution_end', toolCallId: 'e1', toolName: 'edit', isError: false });
+    expect(f.view.touchedBtn.style.display).toBe('');
+    expect(f.view.touchedBtn.textContent).toBe('1');
+    f.view.touchedBtn.click();
+    expect(f.view.touchedEl.style.display).toBe('');
+    expect(f.view.touchedEl.textContent).toContain('Knowledge/Foo.md');
+    expect(f.view.touchedEl.textContent).toContain('- Old line');
+    expect(f.view.touchedEl.textContent).toContain('+ New line');
+  });
+
+  test('spaced-retrieval queue ranks contested and untested claims ahead of recently practiced ones', () => {
+    const a = new TFile('Knowledge/A.md', 'A');
+    const b = new TFile('Knowledge/B.md', 'B');
+    const c = new TFile('Knowledge/C.md', 'C');
+    const fm: Record<string, any> = {
+      [a.path]: { type: 'claim', last_practiced: '2026-12-05' },
+      [b.path]: { type: 'claim', contested: true },
+      [c.path]: { type: 'claim' },
+    };
+    const ranked = rankDueClaims([a, b, c], (f) => fm[f.path], [], Date.parse('2026-12-06'));
+    expect(ranked.map((r) => [r.file.basename, r.reason])).toEqual([
+      ['B', 'Contested'],
+      ['C', 'Untested'],
+      ['A', '1d ago'],
+    ]);
+  });
+
+  test('Study Lens inspects path state and claim status for Knowledge notes', async () => {
+    const f = await fixture();
+    const { file: pathFile } = addPath(f, 'a["Foundation"]:::held --> b["Apply"]:::current');
+    const claim = new TFile('Knowledge/Foundation.md', 'Foundation');
+    f.view.app.vault.getMarkdownFiles = () => [pathFile, claim];
+    f.view.app.metadataCache.resolvedLinks = { [pathFile.path]: { [claim.path]: 1 } };
+    const origCache = f.view.app.metadataCache.getFileCache;
+    f.view.app.metadataCache.getFileCache = (file: TFile) => file === claim ? { frontmatter: { type: 'claim', contested: true } } : origCache(file);
+    const info = await inspectNoteForLens(f.view.app, claim);
+    expect(info).toMatchObject({ pathName: 'P', nodeState: 'held', claimStatus: 'Contested', claimTone: 'is-error' });
   });
 });
 
@@ -821,5 +891,27 @@ describe('dynamic learning hub', () => {
     expect(hub.containerEl.textContent).toContain('No learning paths yet');
     expect(hub.containerEl.textContent).not.toContain('Stale');
     hub.onunload();
+  });
+});
+
+describe('incremental streaming block splitter', () => {
+  test('freezes completed paragraphs and keeps streaming tail separate', () => {
+    const { stable, tail } = splitStableBlocks('First paragraph.\n\nSecond paragraph.\n\nThird in progress');
+    expect(stable).toEqual(['First paragraph.', 'Second paragraph.']);
+    expect(tail).toBe('Third in progress');
+  });
+
+  test('keeps blank lines inside fenced code blocks together', () => {
+    const src = 'Intro\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\nTrailing';
+    const { stable, tail } = splitStableBlocks(src);
+    expect(stable).toEqual(['Intro', '```ts\nconst a = 1;\n\nconst b = 2;\n```']);
+    expect(tail).toBe('Trailing');
+  });
+
+  test('keeps unclosed fenced code block in tail until closed', () => {
+    const src = 'Intro\n\n```ts\nconst a = 1;\n\nconst b = 2;';
+    const { stable, tail } = splitStableBlocks(src);
+    expect(stable).toEqual(['Intro']);
+    expect(tail).toBe('```ts\nconst a = 1;\n\nconst b = 2;');
   });
 });

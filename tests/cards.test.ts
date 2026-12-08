@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { askCard, quizCard, reviewCard } from '../src/cards';
+import { narrowCard, orderCard, recallCard, spotCard } from '../src/cards-extra';
 import { button, document, key, markdown, root, window } from './dom';
 
 const question = { id: 'q1', prompt: 'Which mechanism explains it?', options: ['Right mechanism', 'Wrong mechanism'], correctIndex: 0, explanation: 'The mechanism, not its label, determines the result.' };
@@ -285,5 +286,58 @@ describe('card keyboard paths', () => {
     const pending = reviewCard(el, review, markdown);
     key(el.querySelector('.pi-learn-card-review') as HTMLElement, 'Enter');
     expect((await pending).outcomes[0].accepted).toBe(true);
+  });
+
+  test('confidence preset pills sync with slider and multi-step cards render progress', async () => {
+    const el = root();
+    const pending = quizCard(el, { ...quiz, questions: [question, { ...question, id: 'q2' }] }, markdown);
+    const fill = el.querySelector('.pi-learn-card-progress-fill') as HTMLElement;
+    expect(fill.style.width).toBe('50%');
+    button(el, '75%').click();
+    expect((el.querySelector('input[type="range"]') as HTMLInputElement).value).toBe('75');
+    expect(el.querySelector('.pi-learn-confidence-value')!.textContent).toBe('75%');
+    reveal(el, 0);
+    expect(button(el, '75%').disabled).toBe(true);
+    button(el, 'Next question').click();
+    expect(fill.style.width).toBe('100%');
+    reveal(el, 0);
+    button(el, 'Done').click();
+    const result = await pending;
+    expect(result.answers[0].confidence).toBe(75);
+  });
+
+  test('narrow, recall, spot and order cards settle with structured results', async () => {
+    const nEl = root();
+    const nPending = narrowCard(nEl, { topic: 'Scope', candidates: [{ id: 'c1', oneLine: 'Keep me' }, { id: 'c2', oneLine: 'Drop me' }] }, markdown);
+    button(nEl, 'Keep').click();
+    nEl.querySelector('textarea')!.value = 'Redundant';
+    button(nEl, 'Drop').click();
+    expect(await nPending).toEqual({
+      topic: 'Scope',
+      verdicts: [{ id: 'c1', kept: true, why: null }, { id: 'c2', kept: false, why: 'Redundant' }],
+      cancelled: false,
+    });
+
+    const rEl = root();
+    const rPending = recallCard(rEl, { topic: 'Backpressure', prompts: [{ id: 'r1', prompt: 'Explain it', reference: 'Slows producer.' }] }, markdown);
+    rEl.querySelector('textarea')!.value = 'It slows the sender down.';
+    button(rEl, 'Reveal reference').click();
+    button(rEl, 'Solid').click();
+    expect((await rPending).answers[0]).toMatchObject({ id: 'r1', rating: 'solid', response: 'It slows the sender down.' });
+
+    const sEl = root();
+    const sPending = spotCard(sEl, { topic: 'Locking', items: [{ id: 's1', prompt: 'Find the bug', lines: ['lock(a)', 'unlock(b)'], flawIndex: 1, explanation: 'Mismatched unlock.' }] }, markdown);
+    sEl.querySelectorAll<HTMLButtonElement>('.pi-learn-spot-line')[1].click();
+    button(sEl, 'Check line').click();
+    button(sEl, 'Done').click();
+    expect((await sPending).answers[0]).toMatchObject({ id: 's1', selectedIndex: 1, correct: true });
+
+    const oEl = root();
+    const oPending = orderCard(oEl, { topic: 'Flow', items: [{ id: 'o1', prompt: 'Order steps', steps: ['First', 'Second'] }] }, markdown);
+    // Initial shuffle puts ['Second', 'First']; move Second down -> ['First', 'Second'].
+    oEl.querySelectorAll<HTMLButtonElement>('button[aria-label="Move down"]')[0].click();
+    button(oEl, 'Check order').click();
+    button(oEl, 'Done').click();
+    expect((await oPending).answers[0]).toMatchObject({ id: 'o1', correct: true, submittedOrder: ['First', 'Second'] });
   });
 });

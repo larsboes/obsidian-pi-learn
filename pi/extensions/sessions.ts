@@ -1,6 +1,6 @@
 import { SessionManager, type ExtensionAPI, type SessionInfo } from '@earendil-works/pi-coding-agent';
 
-type Kind = 'teach' | 'practice' | 'curate';
+type Kind = 'teach' | 'practice' | 'curate' | 'ingest' | 'synthesize';
 type SessionSource = Pick<SessionInfo, 'path' | 'name' | 'modified' | 'messageCount' | 'firstMessage'>;
 export interface LearnSession {
   path: string;
@@ -19,7 +19,7 @@ function targetText(text: string): string {
 }
 
 function learningTarget(name: string | undefined, firstMessage: string): { kind: Kind; target: string } | null {
-  const named = /^Learn · (teach|practice|curate) · (.+)$/s.exec(name ?? '');
+  const named = /^Learn · (teach|practice|curate|ingest|synthesize) · (.+)$/s.exec(name ?? '');
   if (named) {
     const target = targetText(named[2]);
     return target ? { kind: named[1] as Kind, target } : null;
@@ -27,14 +27,14 @@ function learningTarget(name: string | undefined, firstMessage: string): { kind:
 
   let prompt = firstMessage.trim();
   let kind: Kind | undefined;
-  const expanded = /^<skill name="(teach|practice|curate)" location="[^"]+">/.exec(prompt);
+  const expanded = /^<skill name="(teach|practice|curate|ingest|synthesize)" location="[^"]+">/.exec(prompt);
   if (expanded) {
     const end = prompt.lastIndexOf('</skill>');
     if (end < 0) return null;
     kind = expanded[1] as Kind;
     prompt = prompt.slice(end + '</skill>'.length).trim();
   }
-  const invocation = /^\/skill:(teach|practice|curate)\s+/.exec(prompt);
+  const invocation = /^\/skill:(teach|practice|curate|ingest|synthesize)\s+/.exec(prompt);
   if (invocation) {
     kind = invocation[1] as Kind;
     prompt = prompt.slice(invocation[0].length);
@@ -46,7 +46,7 @@ function learningTarget(name: string | undefined, firstMessage: string): { kind:
   const path = new RegExp(`^Continue the learning path ${anchor}(?= at |\\.|$)`).exec(prompt)
     ?? new RegExp(`^Practice the held nodes of the learning path ${anchor}(?=\\.|$)`).exec(prompt)
     ?? new RegExp(`^Practice the claims of ${anchor}, on the learning path ${anchor}(?=\\.|$)`).exec(prompt);
-  const focus = new RegExp(`^(?:Teach |Practice the claims of |Curate )${anchor}(?=[:.]|$)`).exec(prompt);
+  const focus = new RegExp(`^(?:Teach |Practice the claims of |Curate |Ingest |Synthesize )${anchor}(?=[:.]|$)`).exec(prompt);
   const topic = kind === 'teach' ? /^Teach (.+?): probe what I hold of it, then deepen the note\./.exec(prompt)
     : kind === 'practice' ? /^Practice the claims of (.+?)\.(?:\n|$)/.exec(prompt)
     : /^Curate (.+?)\. Start with this note(?: |$)/.exec(prompt);

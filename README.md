@@ -1,7 +1,9 @@
 # Learn: pi in the Obsidian sidebar
 
-A desktop Obsidian plugin that runs teach, practice and curate sittings with pi, beside the notes they
-write. It runs on macOS, Linux and Windows.
+An Obsidian plugin (desktop and mobile) that runs teach, practice, curate, ingest and synthesize
+sittings with pi, beside the notes they write. Sittings run a local `pi --mode rpc` on macOS, Linux
+and Windows. On a phone, Learn offers Quick review, the Learning Hub, Study Lens and the Vault
+Structure checks without Pi.
 
 ## What it does
 
@@ -134,6 +136,15 @@ discoverable by their heading. The hub lists reusable knowledge and supporting r
 | Run pi in | Windows only: Windows, or WSL with the vault path translated by `wslpath`. |
 | Teach model, Practice model, Curate model | Picked with a fuzzy search over the models pi lists (`get_available_models`), with a thinking level each. Pi's default applies when unset. The footer's model chip and thinking menu change the running sitting and remember the choice for its kind. |
 | Follow edits | After a successful write, open a plain note. A note with raw HTML or embeds does not open automatically; open it deliberately if trusted. |
+
+## On a phone
+
+Obsidian Mobile has no local Pi, so sittings stay on the desktop. These parts work on iOS and
+Android without Pi:
+
+- **Quick review due claims** shows each due claim note. **Reviewed** sets `last_practiced` to
+  today. It does not change `status` or `contested`: a self-rating is not a practice verdict.
+- The Learning Hub, Study Lens and Vault Structure checks.
 
 ## Build and install
 

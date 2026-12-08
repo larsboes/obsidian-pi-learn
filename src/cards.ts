@@ -6,6 +6,7 @@
  * on the interfaces in `questions.ts`.
  */
 
+
 export type RenderMarkdown = (el: HTMLElement, markdown: string) => void;
 
 interface QuizQuestion { id: string; prompt: string; options: string[]; correctIndex: number; explanation?: string }
@@ -37,12 +38,21 @@ const text = (s: string) => (s.trim() ? s.trim() : null);
 
 function shell(parent: HTMLElement, kind: string, topic: string, total: number) {
   const card = parent.createDiv({ cls: `pi-learn-card pi-learn-card-${kind}` });
+  let fill: HTMLElement | null = null;
+  if (total > 1) {
+    const bar = card.createDiv({ cls: 'pi-learn-card-progress', attr: { 'aria-hidden': 'true' } });
+    fill = bar.createDiv({ cls: 'pi-learn-card-progress-fill' });
+  }
   const head = card.createDiv({ cls: 'pi-learn-card-label' });
-  head.createSpan({ cls: 'pi-learn-card-kind', text: kind });
+  head.createSpan({ cls: `pi-learn-card-kind is-${kind}`, text: kind });
   head.createSpan({ cls: 'pi-learn-card-topic', text: topic });
   const counter = head.createSpan({ cls: 'pi-learn-card-count', attr: { 'aria-live': 'polite' } });
   const body = card.createDiv({ cls: 'pi-learn-card-body' });
-  const setCount = (i: number) => counter.setText(`${Math.min(i + 1, total)} / ${total}`);
+  const setCount = (i: number) => {
+    const step = Math.min(i + 1, total);
+    counter.setText(`${step} / ${total}`);
+    if (fill) fill.style.width = `${Math.round((step / total) * 100)}%`;
+  };
   return { card, body, setCount };
 }
 
@@ -67,10 +77,10 @@ function disableControls(root: HTMLElement) {
   ).forEach((control) => { control.disabled = true; });
 }
 
-function archive(item: HTMLElement, line: string) {
+function archive(item: HTMLElement, line: string, tone: 'is-correct' | 'is-wrong' | 'is-neutral' = 'is-neutral') {
   disableControls(item);
-  item.querySelectorAll('.pi-learn-actions, .pi-learn-think-row').forEach((row) => row.remove());
-  const details = item.parentElement!.createEl('details', { cls: 'pi-learn-card-archive' });
+  item.querySelectorAll('.pi-learn-actions, .pi-learn-think-row, .pi-learn-card-hint').forEach((row) => row.remove());
+  const details = item.parentElement!.createEl('details', { cls: `pi-learn-card-archive ${tone}` });
   details.createEl('summary', { text: line });
   details.appendChild(item);
 }
@@ -190,22 +200,47 @@ export function quizCard(
       choices.forEach((c, idx) => (c.onclick = () => choose(idx)));
 
       const conf = item.createDiv({ cls: 'pi-learn-confidence' });
-      conf.createSpan({ cls: 'pi-learn-label', text: 'Confidence' });
-      const slider = conf.createEl('input', {
+      const confTop = conf.createDiv({ cls: 'pi-learn-confidence-row' });
+      confTop.createSpan({ cls: 'pi-learn-label', text: 'Confidence' });
+      const slider = confTop.createEl('input', {
         cls: 'pi-learn-slider is-unset',
         attr: { type: 'range', min: '0', max: '100', step: '5', value: '50', 'aria-label': 'Confidence' },
       });
-      const confValue = conf.createSpan({ cls: 'pi-learn-confidence-value', text: '—' });
+      const confValue = confTop.createSpan({ cls: 'pi-learn-confidence-value', text: '—' });
+      const presetsRow = conf.createDiv({ cls: 'pi-learn-confidence-presets', attr: { role: 'group', 'aria-label': 'Confidence presets' } });
       let confidence: number | null = null;
-      slider.oninput = () => {
-        if (session.done || !active || revealed) return;
-        confidence = Number(slider.value);
+      const presetValues = [25, 50, 75, 100];
+      const presetBtns = presetValues.map((val) => {
+        const b = presetsRow.createEl('button', {
+          cls: 'pi-learn-conf-pill',
+          text: `${val}%`,
+          attr: { type: 'button', 'aria-pressed': 'false' },
+        });
+        b.onclick = () => {
+          if (session.done || !active || revealed) return;
+          slider.value = String(val);
+          applyConfidence(val);
+        };
+        return b;
+      });
+      const applyConfidence = (val: number) => {
+        confidence = val;
         slider.removeClass('is-unset');
         confValue.setText(`${confidence}%`);
+        presetBtns.forEach((b, idx) => {
+          const hit = presetValues[idx] === val;
+          b.toggleClass('is-selected', hit);
+          b.setAttribute('aria-pressed', String(hit));
+        });
+      };
+      slider.oninput = () => {
+        if (session.done || !active || revealed) return;
+        applyConfidence(Number(slider.value));
       };
 
       const think = item.createDiv({ cls: 'pi-learn-think' });
-      think.createDiv({ cls: 'pi-learn-label', text: 'Your thinking' });
+      const thinkHead = think.createDiv({ cls: 'pi-learn-think-head' });
+      thinkHead.createSpan({ cls: 'pi-learn-label', text: 'Your thinking' });
       const thinking = think.createEl('textarea', {
         cls: 'pi-learn-think-field',
         attr: {
@@ -213,11 +248,12 @@ export function quizCard(
           placeholder: predict ? 'What would have to happen? Guess out loud.' : 'Why this answer? Whatever comes to mind.',
         },
       });
-      const row = think.createDiv({ cls: 'pi-learn-think-row' });
-      row.createSpan({ cls: 'pi-learn-hint', text: '1–9 pick · 0 don\'t know · ↵ submit · ⇧↵ newline' });
-      const stop = button(row, 'Stop', 'mod-muted');
-      const submit = button(row, 'Submit answer', 'mod-cta');
+      const row = item.createDiv({ cls: 'pi-learn-think-row' });
+      const actions = row.createDiv({ cls: 'pi-learn-actions' });
+      const stop = button(actions, 'Stop', 'mod-muted');
+      const submit = button(actions, 'Submit answer', 'mod-cta');
       submit.disabled = true;
+      row.createDiv({ cls: 'pi-learn-card-hint', text: '1–9 pick · 0 don\'t know · ↵ submit · ⇧↵ newline' });
       const cancel = () => { if (active) session.finish(true); };
       stop.onclick = cancel;
       thinking.addEventListener('input', () => {
@@ -250,6 +286,7 @@ export function quizCard(
         });
         thinking.disabled = true;
         slider.disabled = true;
+        presetBtns.forEach((b) => { b.disabled = true; });
         row.remove();
 
         const reveal = item.createDiv({ cls: `pi-learn-reveal ${correct ? 'is-correct' : 'is-wrong'}` });
@@ -289,7 +326,11 @@ export function quizCard(
           if (session.done || !active) return;
           active = false;
           answer.note = text(note.value);
-          archive(item, `Question ${i + 1} · ${verdict}${contested ? ' · grading contested' : ''}`);
+          archive(
+            item,
+            `Question ${i + 1} · ${verdict}${contested ? ' · grading contested' : ''}`,
+            correct ? 'is-correct' : idk ? 'is-neutral' : 'is-wrong',
+          );
           show(i + 1);
         };
         session.keys(item, (e) => {
@@ -348,7 +389,7 @@ export function reviewCard(
         if (!accepted && !text(note.value)) return note.focus({ preventScroll: true });
         active = false;
         outcomes.push({ id: r.id, accepted, note: accepted ? null : text(note.value) });
-        archive(item, `Review ${i + 1} · ${accepted ? 'Accepted' : 'Pushed back'}`);
+        archive(item, `Review ${i + 1} · ${accepted ? 'Accepted' : 'Pushed back'}`, accepted ? 'is-correct' : 'is-wrong');
         show(i + 1);
       };
       const push = button(actions, 'Push back', 'mod-muted');
@@ -424,9 +465,11 @@ export function askCard(
         const b = list.createEl('button', { cls: 'pi-learn-option' });
         b.createSpan({ cls: 'pi-learn-radio' });
         const words = b.createSpan({ cls: 'pi-learn-option-label' });
-        words.createDiv({ text: o.label });
+        const titleRow = words.createDiv({ cls: 'pi-learn-option-title' });
+        titleRow.createSpan({ text: o.label });
+        if (idx === q.recommendedIndex) titleRow.createSpan({ cls: 'pi-learn-rec-badge', text: 'Recommended' });
         if (o.consequence) words.createDiv({ cls: 'pi-learn-consequence', text: o.consequence });
-        b.createSpan({ cls: 'pi-learn-option-key', text: `${idx + 1}${idx === q.recommendedIndex ? ' · ★ recommended' : ''}` });
+        b.createSpan({ cls: 'pi-learn-option-key', text: String(idx + 1) });
         b.onclick = () => choose(idx);
         return b;
       });
@@ -475,7 +518,7 @@ export function askCard(
           followedRecommendation: own || q.recommendedIndex === undefined ? null : selected === q.recommendedIndex,
           skipped: false,
         });
-        archive(item, `Decision ${i + 1} · ${own ?? q.options[selected as number].label}`);
+        archive(item, `Decision ${i + 1} · ${own ?? q.options[selected as number].label}`, 'is-correct');
         show(i + 1);
       };
       session.keys(item, (e) => {
