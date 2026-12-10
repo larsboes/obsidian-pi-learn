@@ -122,8 +122,9 @@ Learning may be the same folder as Knowledge or a folder inside it. Knowledge mu
 inside Learning. The log must be
 inside the learning folder. The plugin reads the layout at startup and before review.
 
-**Learn: Check vault structure** previews misplaced typed notes, missing required metadata and
-unresolved wikilinks. Each Apply move action uses Obsidian's file manager, respects its link-update
+**Learn: Check vault structure** checks the notes in the Learning and Knowledge folders and every
+learning path. It previews misplaced typed notes, missing required metadata and unresolved wikilinks.
+Typed notes in other folders are not checked. Each Apply move action uses Obsidian's file manager, respects its link-update
 setting and refuses existing destinations. Ambiguous notes require inspection; the command
 does not infer semantic duplicates, merge notes, move figures or change learning evidence.
 New concepts may use `type: concept`; existing `type: note` concepts remain eligible in Knowledge.
