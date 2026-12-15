@@ -10,11 +10,13 @@
     "deploy": "bun run build && V=\"${OBSIDIAN_VAULT:-$HOME/Library/Mobile Documents/iCloud~md~obsidian/Documents/Vault}\" && P=\"$V/.obsidian/plugins/pi-learn\" && mkdir -p \"$P\" && rm -rf \"$P/pi\" && cp dist/main.js manifest.json styles.css \"$P/\" && cp -R pi \"$P/\" && mkdir -p \"$P/pi/packages/pi-questions\" && cp -R node_modules/pi-questions/package.json node_modules/pi-questions/index.ts node_modules/pi-questions/src node_modules/pi-questions/LICENSE \"$P/pi/packages/pi-questions/\""
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@socketsecurity/bun-security-scanner": "^1.1.3",
     "@types/node": "26.6.12",
     "linkedom": "0.18.15",
     "obsidian": "1.16.0",
     "pi-questions": "github:larsboes/pi-questions#v0.1.0",
+    "typebox": "1.3.27",
     "typescript": "7.0.2"
   }
 }

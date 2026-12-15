@@ -183,7 +183,7 @@ paraphrase [amosblomqvist/learnharness](https://github.com/amosblomqvist/learnha
 
 MIT. See [LICENSE](LICENSE).
 
-`bun run check` in this directory typechecks `src/` and runs `tests/` against linkedom: the cards'
+`bun run check` in this directory typechecks `src/` and `pi/extensions/` against the pinned Pi version and runs `tests/` against linkedom: the cards'
 keyboard and cancellation paths, sitting start, reset and finish, pending dialogs, and scroll
 position. Those tests use a stub for Obsidian, so they do not prove the view renders.
 
