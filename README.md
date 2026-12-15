@@ -12,7 +12,7 @@ Structure checks without Pi.
   (`src/launch.ts`). Pi's own settings and the vault's project skills load as well. If pi-questions
   is also installed in Pi, the first copy registers the tools and the other stays inactive.
 - Renders ordinary Markdown, LaTeX and wikilinks in replies. Uses Learn's own validated
-  `learn-activity` block for interactive exercises, independent of the Interactive plugin.
+  `learn-activity` block for interactive exercises, independent of the [Interactive](https://github.com/larsboes/obsidian-interactive) plugin.
   Chat code fences are inert, and raw HTML and automatic embeds don't render.
   The path graph still renders as Mermaid under Plan.
 - Renders `ask`, `quiz`, `narrow`, `recall`, `spot` and `order` as inline cards. It sets
