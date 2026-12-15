@@ -148,6 +148,14 @@ Android without Pi:
   today. It does not change `status` or `contested`: a self-rating is not a practice verdict.
 - The Learning Hub, Study Lens and Vault Structure checks.
 
+## Install from a release
+
+Download `pi-learn-<version>.zip` from the
+[latest release](https://github.com/larsboes/obsidian-pi-learn/releases/latest) and unzip it into
+`<vault>/.obsidian/plugins/`, so that the files sit in `.obsidian/plugins/pi-learn/`. Enable
+Learn under Community plugins. Sittings need the `pi/` folder from the zip. An install that only
+takes `main.js`, `manifest.json` and `styles.css`, as BRAT does, gives the phone features only.
+
 ## Build and install
 
 ```sh
@@ -155,8 +163,8 @@ bun run deploy
 ```
 
 Deploy copies `main.js`, `manifest.json`, `styles.css` and `pi/` into the vault's plugin folder,
-and pi-questions from `node_modules` into `pi/packages/pi-questions`. The version is the tag in
-`package.json`.
+and pi-questions from `node_modules` into `pi/packages/pi-questions`. The pi-questions version is
+the tag in `package.json`.
 Set `OBSIDIAN_VAULT` to target a different local vault. Reload the plugin in Obsidian.
 
 ## Bundled pi files
