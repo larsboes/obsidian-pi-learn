@@ -8,7 +8,8 @@ describe('learnResources', () => {
   test('points at the bundled pi folder inside the plugin', () => {
     const r = learnResources(`${vault}/`, '.obsidian/plugins/pi-learn');
     expect(r.extensions).toEqual([
-      `${vault}/.obsidian/plugins/pi-learn/pi/extensions/questions.ts`,
+      `${vault}/.obsidian/plugins/pi-learn/pi/packages/pi-questions`,
+      `${vault}/.obsidian/plugins/pi-learn/pi/extensions/learn-cards.ts`,
       `${vault}/.obsidian/plugins/pi-learn/pi/extensions/sessions.ts`,
     ]);
     expect(r.skills).toEqual([`${vault}/.obsidian/plugins/pi-learn/pi/skills`]);
@@ -26,7 +27,7 @@ describe('buildLaunch with resources', () => {
   test('quotes paths with spaces for the login shell', () => {
     const l = buildLaunch(settings, vault, 'darwin', { SHELL: '/bin/zsh' }, resources);
     expect(l.args[1]).toBe(
-      `exec pi --mode rpc -e '${resources.extensions[0]}' -e '${resources.extensions[1]}' --skill '${resources.skills[0]}'`,
+      `exec pi --mode rpc ${resources.extensions.map((e) => `-e '${e}'`).join(' ')} --skill '${resources.skills[0]}'`,
     );
   });
 

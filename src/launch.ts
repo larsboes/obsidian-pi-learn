@@ -1,4 +1,4 @@
-/** The value `questions.ts` (`HOST_PROTOCOL`) expects before it hands widgets to this client. */
+/** The value pi-questions (`HOST_PROTOCOL`) expects before it hands widgets to this client. */
 export const QUESTIONS_PROTOCOL = 'pi-questions/v1';
 
 export type Launcher = 'native' | 'wsl';
@@ -23,7 +23,10 @@ export interface Launch {
   shell?: boolean;
 }
 
-/** Files Learn ships for pi: the `questions` and `sessions` extensions and the skill folder. */
+/**
+ * Files Learn ships for pi: the pi-questions package, the `learn-cards` and `sessions` extensions,
+ * and the skill folder.
+ */
 export interface PiResources {
   extensions: string[];
   skills: string[];
@@ -39,7 +42,11 @@ export function learnResources(vaultPath: string, pluginDir: string): PiResource
   const sep = vaultPath.includes('\\') ? '\\' : '/';
   const root = [vaultPath.replace(/[\\/]+$/, ''), ...pluginDir.split('/'), 'pi'].join(sep);
   return {
-    extensions: ['questions.ts', 'sessions.ts'].map((name) => [root, 'extensions', name].join(sep)),
+    extensions: [
+      [root, 'packages', 'pi-questions'],
+      [root, 'extensions', 'learn-cards.ts'],
+      [root, 'extensions', 'sessions.ts'],
+    ].map((parts) => parts.join(sep)),
     skills: [[root, 'skills'].join(sep)],
   };
 }

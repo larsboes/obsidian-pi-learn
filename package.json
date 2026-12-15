@@ -7,13 +7,14 @@
     "test": "bun test tests",
     "check": "bun run typecheck && bun run test",
     "build": "bun build src/main.ts --target browser --format cjs --external obsidian --external child_process --outfile dist/main.js",
-    "deploy": "bun run build && V=\"${OBSIDIAN_VAULT:-$HOME/Library/Mobile Documents/iCloud~md~obsidian/Documents/Vault}\" && mkdir -p \"$V/.obsidian/plugins/pi-learn\" && cp dist/main.js manifest.json styles.css \"$V/.obsidian/plugins/pi-learn/\" && cp -R pi \"$V/.obsidian/plugins/pi-learn/\""
+    "deploy": "bun run build && V=\"${OBSIDIAN_VAULT:-$HOME/Library/Mobile Documents/iCloud~md~obsidian/Documents/Vault}\" && P=\"$V/.obsidian/plugins/pi-learn\" && mkdir -p \"$P\" && rm -rf \"$P/pi\" && cp dist/main.js manifest.json styles.css \"$P/\" && cp -R pi \"$P/\" && mkdir -p \"$P/pi/packages/pi-questions\" && cp -R node_modules/pi-questions/package.json node_modules/pi-questions/index.ts node_modules/pi-questions/src node_modules/pi-questions/LICENSE \"$P/pi/packages/pi-questions/\""
   },
   "devDependencies": {
     "@socketsecurity/bun-security-scanner": "^1.1.3",
     "@types/node": "26.6.12",
     "linkedom": "0.18.15",
     "obsidian": "1.16.0",
+    "pi-questions": "github:larsboes/pi-questions#v0.1.0",
     "typescript": "7.0.2"
   }
 }
